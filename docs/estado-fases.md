@@ -4,7 +4,7 @@
 - **F0** (v1.35): Cimientos, medidor de cobertura ✅
 - **F1** (v1.36): Ergonomía diaria (comprensiones, rebanadas, enumerar, zip) ✅
 - **F3** (v1.37): FFI completo — tipos, dlopen, callbacks C API, CI libffi, 13 ejemplos ✅
-- **F4** (v1.39): HTTP nativo — http_get, http_post via curl ✅
+- **F4** (v1.39): HTTP completo (http_get, http_post, http_servir) ✅
 
 ## En progreso (WIP)
 - **F2** (v1.38): Generadores — frontend completo (lexer/parser/compiler), VM pendiente (coroutines)

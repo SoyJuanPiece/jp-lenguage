@@ -90,7 +90,7 @@ typedef struct {
 
 typedef enum {
     O_TEXTO = 1, O_LISTA, O_FUNCION, O_NATIVA, O_CELDA, O_ITER, O_DICTO, O_LIGADA,
-    O_CLASE, O_INSTANCIA, O_METODO, O_PUNTERO, O_ANFITRION
+    O_CLASE, O_INSTANCIA, O_METODO, O_PUNTERO, O_ANFITRION, O_GENERADOR
 } TipoObj;
 
 struct Obj {
@@ -129,6 +129,7 @@ typedef struct Funcion {
     uint32_t n_upvalues;
     DescUpvalue *upvalues;
     uint32_t n_const_i, n_const_d, n_const_s;
+    int es_generador; /* 1 si la función contiene 'cede' */
     int64_t *const_i;
     double *const_d;
     Texto **const_s;
@@ -263,6 +264,17 @@ typedef struct {
     Obj cabecera;
     void *direccion;
 } Puntero;
+
+/* Generador: función suspendida que produce valores uno a uno. */
+typedef struct {
+    Obj cabecera;
+    Funcion *funcion;       /* función generadora */
+    uint32_t *ip_guardado;  /* IP donde se suspendió */
+    Valor *base_guardado;   /* base de locals guardada */
+    int estado;             /* 0=suspendido, 1=ejecutando, 2=terminado */
+    Valor ultimo_valor;     /* último valor cedido */
+    JP_VM *vm;
+} Generador;
 
 /* Un método ya ligado a su objeto: punto.mover (sin llamar todavía). */
 typedef struct {

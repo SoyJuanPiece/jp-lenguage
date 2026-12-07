@@ -63,3 +63,15 @@ paridad: $(TOKENS) $(JPAST) $(JPCOMPILAR)
 	cd .. && python herramientas/jpb_paridad.py
 
 .PHONY: todo limpio test lexer ast jpb paridad
+
+# Biblioteca embebible (Fase 1 del plan poliglota).
+libjp.so: jpvm.c ast.c parser.c lexer.c compilar.c
+	$(CC) $(CFLAGS) -DJP_RUNTIME_LIB -fPIC -shared -o ../libjp.so $^ $(LDFLAGS)
+
+libjp.a: jpvm.c ast.c parser.c lexer.c compilar.c
+	$(CC) $(CFLAGS) -DJP_RUNTIME_LIB -fPIC -c $^ -I../include
+	$(AR) rcs ../libjp.a jpvm.o ast.o parser.o lexer.o compilar.o
+	rm -f *.o
+
+.PHONY: libjp
+libjp: libjp.so libjp.a

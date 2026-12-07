@@ -53,11 +53,13 @@ JpNodo *jp_nodo_nuevo(JpArena *arena, JpNodoTipo tipo, int linea) {
 }
 
 void jp_nodos_agregar(JpArena *arena, JpNodos *lista, JpNodo *nodo) {
-    (void)arena;
     if (lista->n >= lista->capacidad) {
         int nueva = lista->capacidad ? lista->capacidad * 2 : 8;
-        JpNodo **datos = (JpNodo **)realloc(lista->datos, (size_t)nueva * sizeof(JpNodo *));
+        JpNodo **datos = (JpNodo **)jp_arena_reservar(arena, (size_t)nueva * sizeof(JpNodo *));
         if (!datos) return;
+        if (lista->datos && lista->capacidad > 0) {
+            memcpy(datos, lista->datos, (size_t)lista->n * sizeof(JpNodo *));
+        }
         lista->datos = datos;
         lista->capacidad = nueva;
     }

@@ -1,4 +1,10 @@
 {
+  "linux-x86_64": {
+    "fecha": "2026-12-03",
+    "motor": "jpvm (C11)",
+    "ms": 50.6,
+    "programa": "benchmark.jp"
+  },
   "win32-amd64": {
     "fecha": "2026-11-24",
     "motor": "jpvm (C11)",

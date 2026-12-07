@@ -1,5 +1,15 @@
 # Cambios de JP
 
+## 1.38.0 — API C embebible y `libjp` (avance Fase 1 del plan políglota) (2026-12-04)
+
+- API pública C en `include/jp.h`: `JP_VM`, `JP_Value`, handles, errores,
+  `jp_eval`, `jp_call`, globales, valores, listas, diccionarios, funciones
+  anfitrionas.
+- `libjp.so` y `libjp.a` generables desde `motor-c/` (Linux x86_64).
+- Corrección de fugas en `jp_vm_destroy`, `jp_eval` y `jp_call` (ASan/UBSan).
+- `docs/auditoria-poliglota.md` con estado real y marcado de fases.
+- `CMakeLists.txt` inicial (no verificado en este entorno).
+
 ## 1.37.0 — FFI: llamar a C desde JP (F3, base) (2026-11-24)
 
 Abre **F3** de [`docs/roadmap-cobertura.md`](docs/roadmap-cobertura.md): JP deja

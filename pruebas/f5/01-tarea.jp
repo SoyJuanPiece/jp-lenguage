@@ -1,0 +1,10 @@
+# Fase 5: Concurrencia básica (tareas en hilos).
+funcion calcular() {
+    devuelve 42
+}
+
+variable t = iniciar_tarea(calcular)
+imprime("tarea iniciada")
+variable r = esperar_tarea(t)
+imprime("resultado:", r)
+imprime("tarea terminada:", tarea_terminada(t))

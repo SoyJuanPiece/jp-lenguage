@@ -56,6 +56,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <pthread.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -90,7 +91,7 @@ typedef struct {
 
 typedef enum {
     O_TEXTO = 1, O_LISTA, O_FUNCION, O_NATIVA, O_CELDA, O_ITER, O_DICTO, O_LIGADA,
-    O_CLASE, O_INSTANCIA, O_METODO, O_PUNTERO, O_ANFITRION, O_GENERADOR
+    O_CLASE, O_INSTANCIA, O_METODO, O_PUNTERO, O_ANFITRION, O_GENERADOR, O_TAREA
 } TipoObj;
 
 struct Obj {
@@ -276,6 +277,17 @@ typedef struct {
     JP_VM *vm;
 } Generador;
 
+/* Tarea: función ejecutándose en un hilo del SO. */
+typedef struct {
+    Obj cabecera;
+    pthread_t hilo;
+    int terminada;
+    Valor resultado;
+    int tiene_resultado;
+    JP_VM *vm;
+    Funcion *funcion;
+} Tarea;
+
 /* Un método ya ligado a su objeto: punto.mover (sin llamar todavía). */
 typedef struct {
     Obj cabecera;
@@ -418,6 +430,9 @@ struct JP_VM {
     int error_activo;
     JP_Status ultimo_status;
 };
+
+/* Mutex global (GIL) para proteger el estado de la VM entre hilos. */
+static pthread_mutex_t vm_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 /* La VM "actual" es sólo un puntero de enrutado por hilo. Todo el estado
  * mutable vive en la instancia; las funciones internas lo usan para no
@@ -6057,7 +6072,8 @@ void jp_vm_destroy(JP_VM *v) {
             case O_DICTO: { Dicto *d = (Dicto *)obj; free(d->entradas); free(d->indice); break; }
             case O_FUNCION: { Cierre *c = (Cierre *)obj; free(c->upvalues); break; }
             case O_CLASE: { Clase *c = (Clase *)obj; free(c->nombres_met); free(c->metodos); break; }
-            case O_ANFITRION: { Anfitrion *a = (Anfitrion *)obj; /* nombre es propiedad del registro */ break; }
+             case O_ANFITRION: { Anfitrion *a = (Anfitrion *)obj; /* nombre es propiedad del registro */ break; }
+             case O_TAREA: { Tarea *t = (Tarea *)obj; if (t->tiene_resultado) marcar(t->resultado); break; }
             default: break;
             }
             free(obj);
@@ -6947,6 +6963,59 @@ JP_Status jp_ffi_call(JP_VM *v, const char *library, const char *symbol,
                          "jp_ffi_call: requiere libffi (compilar con -DHAVE_LIBFFI)");
 }
 
+
+/* ----------------------------------------------------- Concurrencia (tareas) */
+static void *tarea_hilo(void *arg) {
+    Tarea *t = (Tarea *)arg;
+    JP_VM *v = t->vm;
+    pthread_mutex_lock(&vm_mutex);
+    vm = v;
+    JP_Value *resultado = NULL;
+    JP_Error err;
+    JP_Status st = jp_call(v, t->funcion->nombre->datos, NULL, 0, &resultado, &err);
+    if (st == JP_OK && resultado) {
+        t->resultado = resultado->valor;
+        t->tiene_resultado = 1;
+    }
+    t->terminada = 1;
+    pthread_mutex_unlock(&vm_mutex);
+    return NULL;
+}
+
+static Valor nativa_iniciar_tarea(VM *v, int argc, Valor *args) {
+    if (argc < 1 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_FUNCION)
+        error_en(0, "iniciar_tarea(funcion) espera una función");
+    Cierre *cierre = (Cierre *)args[0].v.obj;
+    Funcion *funcion = cierre->funcion;
+
+    Tarea *t = (Tarea *)nuevo_objeto(sizeof(Tarea), O_TAREA);
+    t->funcion = funcion;
+    t->vm = v;
+    t->terminada = 0;
+    t->tiene_resultado = 0;
+    t->resultado = de_nulo();
+
+    pthread_create(&t->hilo, NULL, tarea_hilo, t);
+    return de_objeto((Obj *)t);
+}
+
+static Valor nativa_esperar_tarea(VM *v, int argc, Valor *args) {
+    if (argc < 1 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_TAREA)
+        error_en(0, "esperar_tarea(tarea) espera una tarea");
+    Tarea *t = (Tarea *)args[0].v.obj;
+    pthread_join(t->hilo, NULL);
+    t->terminada = 1;
+    if (t->tiene_resultado) return t->resultado;
+    return de_nulo();
+}
+
+static Valor nativa_tarea_terminada(VM *v, int argc, Valor *args) {
+    if (argc < 1 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_TAREA)
+        error_en(0, "tarea_terminada(tarea) espera una tarea");
+    Tarea *t = (Tarea *)args[0].v.obj;
+    return de_bool(t->terminada);
+}
+
 static void instalar_nativas_estandar(JP_VM *v) {
     (void)v;
     instalar_nativa("muestra", -1, nativa_imprime);
@@ -7068,6 +7137,9 @@ static void instalar_nativas_estandar(JP_VM *v) {
     instalar_nativa("separar_patron", 2, nativa_separar_patron);
     instalar_nativa("http_get", 1, nativa_http_get);
     instalar_nativa("http_post", 2, nativa_http_post);
+    instalar_nativa("iniciar_tarea", 1, nativa_iniciar_tarea);
+    instalar_nativa("esperar_tarea", 1, nativa_esperar_tarea);
+    instalar_nativa("tarea_terminada", 1, nativa_tarea_terminada);
 }
 
 /* El ejecutable de línea de comandos se compila con -DJP_RUNTIME_LIB para

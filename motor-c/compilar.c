@@ -443,7 +443,7 @@ static void empujar_hijos(const JpNodo *nodo, const JpNodo ***pila, int *n, int 
             empujar(nodo->cuerpo, pila, n, capacidad);
             break;
         case N_PARAMETRO: empujar(nodo->valor, pila, n, capacidad); break;
-        case N_RETORNA: empujar(nodo->valor, pila, n, capacidad); break;
+        case N_RETORNA: case N_CEDE: empujar(nodo->valor, pila, n, capacidad); break;
         case N_LANZAR: empujar(nodo->expresion, pila, n, capacidad); break;
         case N_SI:
             empujar(nodo->condicion, pila, n, capacidad);
@@ -600,7 +600,7 @@ static void nombres_usados(const JpNodo *nodo, Nombres *destino) {
             case N_FUNCION:
                 empujar(actual->cuerpo, &pila, &n, &capacidad);
                 break;
-            case N_RETORNA:
+            case N_RETORNA: case N_CEDE:
                 empujar(actual->valor, &pila, &n, &capacidad);
                 break;
             default:
@@ -1321,6 +1321,7 @@ static int compilar_sentencia(Compilador *c, const JpNodo *nodo) {
         case N_PARA:
             return compilar_para(c, nodo);
 
+        case N_CEDE:
         case N_RETORNA:
             if (nodo->valor) {
                 if (!compilar_expresion(c, nodo->valor)) return 0;

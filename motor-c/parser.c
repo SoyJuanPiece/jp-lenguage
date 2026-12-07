@@ -940,17 +940,18 @@ static JpNodo *bloque(Parser *p);
 
 static int tipo_anotado(Parser *p, char **destino) {
     static const char *TIPOS[] = {
-        "numero", "entero", "texto", "booleano", "lista", "diccionario",
+        "numero", "flotante", "entero", "texto", "booleano", "lista", "diccionario",
         "funcion", "nulo", "cualquiera", "puntero",
     };
     JpToken *token = esperar(
         p, T_IDENTIFICADOR,
-        "se esperaba un tipo: numero, entero, texto, booleano, lista, diccionario, "
+        "se esperaba un tipo: numero, flotante, entero, texto, booleano, lista, diccionario, "
         "funcion, nulo, puntero o cualquiera");
     if (!token) return 0;
     char normalizado[64];
     snprintf(normalizado, sizeof normalizado, "%s", token->lexema ? token->lexema : "");
     if (strcmp(normalizado, "número") == 0) snprintf(normalizado, sizeof normalizado, "numero");
+    if (strcmp(normalizado, "float") == 0) snprintf(normalizado, sizeof normalizado, "flotante");
     for (size_t i = 0; i < sizeof TIPOS / sizeof TIPOS[0]; i++) {
         if (strcmp(normalizado, TIPOS[i]) == 0) {
             if (destino) *destino = copiar(p, normalizado);
@@ -958,7 +959,7 @@ static int tipo_anotado(Parser *p, char **destino) {
         }
     }
     fallar(p, token->linea, token->columna,
-           "tipo desconocido '%s': usa numero, entero, texto, booleano, "
+           "tipo desconocido '%s': usa numero, flotante, entero, texto, booleano, "
            "lista, diccionario, funcion, nulo, puntero o cualquiera",
            token->lexema ? token->lexema : "");
     return 0;
@@ -1165,6 +1166,18 @@ static JpNodo *sentencia_intenta(Parser *p) {
 static JpNodo *sentencia_retorna(Parser *p) {
     JpToken *token = actual(p);
     JpNodo *n = nodo(p, N_RETORNA, token->linea);
+    if (!n) return NULL;
+    JpTokenType tipo = token->tipo;
+    if (tipo != T_PUNTO_Y_COMA && tipo != T_LLAVE_DER && tipo != T_FIN_DE_ARCHIVO) {
+        n->valor = expresion(p);
+        if (!n->valor) return NULL;
+    }
+    return n;
+}
+
+static JpNodo *sentencia_cede(Parser *p) {
+    JpToken *token = actual(p);
+    JpNodo *n = nodo(p, N_CEDE, token->linea);
     if (!n) return NULL;
     JpTokenType tipo = token->tipo;
     if (tipo != T_PUNTO_Y_COMA && tipo != T_LLAVE_DER && tipo != T_FIN_DE_ARCHIVO) {
@@ -1445,6 +1458,8 @@ static JpNodo *sentencia(Parser *p) {
         resultado = sentencia_fun(p);
     } else if (coincide(p, T_RETORNA)) {
         resultado = sentencia_retorna(p);
+    } else if (coincide(p, T_CEDE)) {
+        resultado = sentencia_cede(p);
     } else if (actual(p)->tipo == T_ROMPER) {
         JpToken *token = avanzar(p);
         resultado = nodo(p, N_ROMPER, token->linea);

@@ -27,7 +27,7 @@ static const char *const NOMBRES[] = {
     "VAR", "FUN", "RETORNA", "SI", "SINO", "MIENTRAS", "PARA", "EN",
     "VERDADERO", "FALSO", "NULO", "Y", "O", "NO", "ROMPER", "CONTINUAR",
     "ELEGIR", "CASO", "INTENTA", "ATRAPA", "FINALMENTE", "LANZAR",
-    "IMPORTAR", "CLASE", "HEREDA", "EXTERNO",
+    "IMPORTAR", "CLASE", "HEREDA", "EXTERNO", "CEDE",
     "FIN_DE_ARCHIVO",
 };
 
@@ -51,6 +51,7 @@ static const PalabraClave CLAVES[] = {
     {"intenta", T_INTENTA}, {"atrapa", T_ATRAPA}, {"finalmente", T_FINALMENTE},
     {"lanzar", T_LANZAR}, {"importar", T_IMPORTAR}, {"clase", T_CLASE},
     {"hereda", T_HEREDA}, {"externo", T_EXTERNO},
+    {"cede", T_CEDE}, {"cede", T_CEDE},
 };
 
 /* ---------- estado del lexer ---------- */

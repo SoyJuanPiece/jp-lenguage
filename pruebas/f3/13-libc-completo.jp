@@ -1,0 +1,29 @@
+# 13. Libc completo: funciones de C via FFI.
+externo "c" {
+    funcion abs(n: entero) -> entero
+    funcion strlen(s: texto) -> entero
+    funcion strcmp(a: texto, b: texto) -> entero
+    funcion getenv(nombre: texto) -> texto
+    funcion time(reloj: puntero) -> entero
+    funcion rand() -> entero
+    funcion srand(semilla: entero) -> entero
+}
+
+imprime("abs(-42) =", abs(-42))
+imprime("strlen(\"JP\") =", strlen("JP"))
+imprime("strcmp(\"a\", \"a\") =", strcmp("a", "a"))
+imprime("strcmp(\"a\", \"b\") =", strcmp("a", "b"))
+
+variable casa = getenv("HOME")
+si casa == nulo {
+    casa = "(sin HOME)"
+}
+imprime("HOME =", casa)
+
+variable ahora = time(nulo)
+imprime("time() > 0:", ahora > 0)
+
+srand(42)
+variable r = rand()
+imprime("rand() =", r)
+imprime("rand() en rango:", r >= 0)

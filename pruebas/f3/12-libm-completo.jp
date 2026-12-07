@@ -1,0 +1,25 @@
+# 12. Libm completo: funciones matemáticas via FFI.
+externo "m" {
+    funcion sin(x: numero) -> numero
+    funcion cos(x: numero) -> numero
+    funcion tan(x: numero) -> numero
+    funcion exp(x: numero) -> numero
+    funcion log(x: numero) -> numero
+    funcion pow(base: numero, exp: numero) -> numero
+    funcion sqrt(x: numero) -> numero
+    funcion fabs(x: numero) -> numero
+    funcion floor(x: numero) -> numero
+    funcion ceil(x: numero) -> numero
+}
+
+variable pi = 3.141592653589793
+imprime("sin(pi/2) =", sin(pi / 2.0))
+imprime("cos(pi) =", cos(pi))
+imprime("tan(pi/4) =", tan(pi / 4.0))
+imprime("exp(1) =", exp(1.0))
+imprime("log(e) =", log(2.718281828459045))
+imprime("pow(2, 8) =", pow(2.0, 8.0))
+imprime("sqrt(144) =", sqrt(144.0))
+imprime("fabs(-5.5) =", fabs(-5.5))
+imprime("floor(3.7) =", floor(3.7))
+imprime("ceil(3.2) =", ceil(3.2))

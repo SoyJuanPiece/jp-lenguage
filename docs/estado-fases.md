@@ -9,8 +9,8 @@
 ## En progreso (WIP)
 - **F2** (v1.38): Generadores — frontend completo (lexer/parser/compiler), VM pendiente (coroutines)
 
-## Pendientes
-- **F5** (v1.40): Concurrencia (hilos, canales, cancelación)
+## Pendientes (actualizado)
+- **F5** (v1.40): Concurrencia básica (tareas en hilos) ✅ — canales y cancelación pendientes
 - **F6** (v2.0): Paquetes y ecosistema
 - **F7** (v2.1): Datos y números (bignums, decimal, SQLite)
 - **F8** (v2.2): Rendimiento (AOT, GC generacional)

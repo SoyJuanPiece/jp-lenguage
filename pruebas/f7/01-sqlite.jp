@@ -1,0 +1,21 @@
+# Fase 7: SQLite via FFI.
+# En ubuntu/CI, libsqlite3 está en /usr/lib y se carga con externo "sqlite3".
+externo "sqlite3" {
+    funcion sqlite3_libversion() -> texto
+    funcion sqlite3_open(filename: texto, ppDb: puntero) -> entero
+    funcion sqlite3_close(db: puntero) -> entero
+}
+
+variable v = sqlite3_libversion()
+imprime("SQLite version:", v)
+
+variable db_ptr = reservar(8)
+variable rc = sqlite3_open(":memory:", db_ptr)
+imprime("sqlite3_open rc:", rc)
+variable db = leer_puntero(db_ptr)
+imprime("db handle:", db != nulo)
+si db != nulo {
+    sqlite3_close(db)
+    imprime("db cerrado")
+}
+liberar(db_ptr)

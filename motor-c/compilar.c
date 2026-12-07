@@ -1091,13 +1091,46 @@ static int compilar_para(Compilador *c, const JpNodo *nodo) {
 static int compilar_modulo(Compilador *c, const JpNodo *nodo) {
     int linea = nodo->linea;
     const char *ruta_texto = nodo->texto ? nodo->texto : "";
-    if (ruta_texto[0] == '@') {
-        fallar(c, linea, "no se pudo resolver '%s': los paquetes con @ aún no están en el motor en C",
-               ruta_texto);
-        return -1;
+    char ruta_paquete[1024];
+    int es_paquete = (ruta_texto[0] == '@');
+    if (es_paquete) {
+        /* Resolver @paquete -> paquetes/<nombre>/principal.jp */
+        const char *nombre = ruta_texto + 1;
+        const char *base = modulo_de(c)->directorio ? modulo_de(c)->directorio : c->directorio_base;
+        /* Buscar en varios directorios */
+        const char *candidatos[] = {
+            "%s/paquetes/%s/principal.jp",
+            "%s/../paquetes/%s/principal.jp",
+            "paquetes/%s/principal.jp",
+            "/home/user/jp-lenguage/paquetes/%s/principal.jp",
+            NULL
+        };
+        int encontrado = 0;
+        for (int i = 0; candidatos[i]; i++) {
+            if (i < 2)
+                snprintf(ruta_paquete, sizeof ruta_paquete, candidatos[i], base, nombre);
+            else
+                snprintf(ruta_paquete, sizeof ruta_paquete, candidatos[i], nombre);
+            FILE *f = fopen(ruta_paquete, "r");
+            if (f) { fclose(f); encontrado = 1; break; }
+        }
+        if (!encontrado) {
+            snprintf(ruta_paquete, sizeof ruta_paquete, "paquetes/%s/principal.jp", nombre);
+        }
+        ruta_texto = ruta_paquete;
     }
     const char *base = modulo_de(c)->directorio ? modulo_de(c)->directorio : c->directorio_base;
-    const char *ruta = unir_ruta(c, base, ruta_texto);
+    const char *ruta;
+    if (es_paquete) {
+        /* @paquete: ruta ya resuelta */
+        ruta = (const char *)malloc(strlen(ruta_paquete) + 1);
+        strcpy((char *)ruta, ruta_paquete);
+    } else if (ruta_texto[0] == '/') {
+        ruta = (const char *)malloc(strlen(ruta_texto) + 1);
+        strcpy((char *)ruta, ruta_texto);
+    } else {
+        ruta = unir_ruta(c, base, ruta_texto);
+    }
     if (!ruta) {
         fallar(c, linea, "sin memoria al resolver '%s'", ruta_texto);
         return -1;

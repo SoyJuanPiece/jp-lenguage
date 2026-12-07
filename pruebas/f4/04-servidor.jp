@@ -1,0 +1,13 @@
+# Fase 4: Servidor HTTP nativo.
+funcion handler(metodo, ruta, cuerpo) {
+    si ruta == "/" {
+        devuelve "Hola desde JP!"
+    }
+    si ruta == "/api" {
+        devuelve "mensaje: API de JP"
+    }
+    devuelve "404: No encontrado"
+}
+
+imprime("Servidor en puerto 8080")
+http_servir(8080, "handler")

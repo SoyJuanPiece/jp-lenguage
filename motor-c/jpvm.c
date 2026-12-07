@@ -57,6 +57,10 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <pthread.h>
+#include <sys/socket.h>
+#include <netinet/in.h>
+#include <unistd.h>
+#include <arpa/inet.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -7135,6 +7139,113 @@ static Valor nativa_cancelar_tarea(VM *v, int argc, Valor *args) {
     return de_nulo();
 }
 
+
+/* ----------------------------------------------------- Servidor HTTP */
+static Valor nativa_http_servir(VM *v, int argc, Valor *args) {
+    if (argc < 2 || args[0].etiqueta != T_INT || args[1].etiqueta != T_OBJ || args[1].v.obj->tipo != O_TEXTO)
+        error_en(0, "http_servir(puerto, nombre_funcion) espera entero, texto");
+    int puerto = (int)args[0].v.entero;
+    Texto *nombre_funcion = (Texto *)args[1].v.obj;
+
+    int servidor = socket(AF_INET, SOCK_STREAM, 0);
+    if (servidor < 0) error_en(0, "http_servir: no se pudo crear socket");
+
+    int opt = 1;
+    setsockopt(servidor, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+
+    struct sockaddr_in direccion;
+    memset(&direccion, 0, sizeof(direccion));
+    direccion.sin_family = AF_INET;
+    direccion.sin_addr.s_addr = INADDR_ANY;
+    direccion.sin_port = htons(puerto);
+
+    if (bind(servidor, (struct sockaddr *)&direccion, sizeof(direccion)) < 0) {
+        close(servidor);
+        error_en(0, "http_servir: no se pudo hacer bind en puerto %d", puerto);
+    }
+    if (listen(servidor, 128) < 0) {
+        close(servidor);
+        error_en(0, "http_servir: no se pudo escuchar");
+    }
+
+    /* Bucle de aceptación (bloqueante, corre hasta que se mata el proceso) */
+    while (1) {
+        struct sockaddr_in cliente_addr;
+        socklen_t cliente_len = sizeof(cliente_addr);
+        int cliente = accept(servidor, (struct sockaddr *)&cliente_addr, &cliente_len);
+        if (cliente < 0) continue;
+
+        char buffer[8192];
+        ssize_t leido = recv(cliente, buffer, sizeof(buffer) - 1, 0);
+        if (leido <= 0) { close(cliente); continue; }
+        buffer[leido] = '\0';
+
+        /* Parsear request line: "GET /path HTTP/1.1" */
+        char metodo[16] = "GET";
+        char ruta[1024] = "/";
+        char *linea = strtok(buffer, "\r\n");
+        if (linea) {
+            sscanf(linea, "%15s %1023s", metodo, ruta);
+        }
+
+        /* Leer body (para POST) */
+        char *body = "";
+        char *body_start = strstr(buffer, "\r\n\r\n");
+        if (body_start) body_start += 4;
+        else body_start = "";
+
+        pthread_mutex_lock(&vm_mutex);
+        vm = v;
+
+        /* Llamar a la función JP handler(metodo, ruta, body) */
+        JP_Value *args[3];
+        JP_Value *arg_metodo = NULL, *arg_ruta = NULL, *arg_body = NULL;
+        jp_value_new_text(v, metodo, strlen(metodo), &arg_metodo);
+        jp_value_new_text(v, ruta, strlen(ruta), &arg_ruta);
+        jp_value_new_text(v, body_start, strlen(body_start), &arg_body);
+        args[0] = arg_metodo;
+        args[1] = arg_ruta;
+        args[2] = arg_body;
+
+        JP_Value *resultado = NULL;
+        JP_Error err;
+        JP_Status st = jp_call(v, nombre_funcion->datos, (JP_Value *const *)args, 3, &resultado, &err);
+
+        char respuesta_body[8192] = "";
+        if (st == JP_OK && resultado) {
+            const char *texto = NULL;
+            /* Obtener texto del resultado */
+            JP_Value *texto_val = resultado;
+            if (texto_val->valor.etiqueta == T_OBJ && texto_val->valor.v.obj->tipo == O_TEXTO) {
+                texto = ((Texto *)texto_val->valor.v.obj)->datos;
+            }
+            if (texto) snprintf(respuesta_body, sizeof respuesta_body, "%s", texto);
+        }
+
+        pthread_mutex_unlock(&vm_mutex);
+
+        /* Enviar respuesta HTTP */
+        char respuesta[16384];
+        int len_body = strlen(respuesta_body);
+        snprintf(respuesta, sizeof respuesta,
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/plain; charset=utf-8\r\n"
+            "Content-Length: %d\r\n"
+            "Connection: close\r\n"
+            "\r\n"
+            "%s", len_body, respuesta_body);
+        send(cliente, respuesta, strlen(respuesta), 0);
+        close(cliente);
+
+        if (arg_metodo) jp_value_release(v, arg_metodo);
+        if (arg_ruta) jp_value_release(v, arg_ruta);
+        if (arg_body) jp_value_release(v, arg_body);
+        if (resultado) jp_value_release(v, resultado);
+    }
+    close(servidor);
+    return de_nulo();
+}
+
 static void instalar_nativas_estandar(JP_VM *v) {
     (void)v;
     instalar_nativa("muestra", -1, nativa_imprime);
@@ -7256,6 +7367,7 @@ static void instalar_nativas_estandar(JP_VM *v) {
     instalar_nativa("separar_patron", 2, nativa_separar_patron);
     instalar_nativa("http_get", 1, nativa_http_get);
     instalar_nativa("http_post", 2, nativa_http_post);
+    instalar_nativa("http_servir", 2, nativa_http_servir);
     instalar_nativa("iniciar_tarea", -1, nativa_iniciar_tarea);
     instalar_nativa("esperar_tarea", 1, nativa_esperar_tarea);
     instalar_nativa("tarea_terminada", 1, nativa_tarea_terminada);

@@ -20,3 +20,12 @@ motor-c/jpcompilar
 # Temporales de desarrollo y salida del medidor de cobertura
 .codebuff_tmp/
 pruebas/cobertura/.salida/
+
+# Binarios y objetos compilados
+*.o
+*.so
+*.a
+jpapi
+jpvm
+kilo.json
+.kilo/

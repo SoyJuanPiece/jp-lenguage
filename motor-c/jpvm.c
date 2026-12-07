@@ -7244,13 +7244,20 @@ static Valor nativa_http_servir(VM *v, int argc, Valor *args) {
         /* Enviar respuesta HTTP */
         char respuesta[16384];
         int len_body = strlen(respuesta_body);
+        /* Detectar tipo de contenido */
+        const char *content_type = "text/plain; charset=utf-8";
+        if (strncmp(respuesta_body, "<html", 5) == 0 ||
+            strncmp(respuesta_body, "<!DOCTYPE", 9) == 0)
+            content_type = "text/html; charset=utf-8";
+        else if (respuesta_body[0] == '{' || respuesta_body[0] == '[')
+            content_type = "application/json; charset=utf-8";
         snprintf(respuesta, sizeof respuesta,
             "HTTP/1.1 200 OK\r\n"
-            "Content-Type: text/plain; charset=utf-8\r\n"
+            "Content-Type: %s\r\n"
             "Content-Length: %d\r\n"
             "Connection: close\r\n"
             "\r\n"
-            "%s", len_body, respuesta_body);
+            "%s", content_type, len_body, respuesta_body);
         send(cliente, respuesta, strlen(respuesta), 0);
         close(cliente);
 

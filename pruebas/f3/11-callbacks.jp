@@ -1,0 +1,8 @@
+# 11. Callbacks C->JP: demostración de la API (requiere código C).
+# Este programa verifica que la función JP existe para ser usada como callback.
+funcion doblar(x) {
+    devuelve x * 2
+}
+
+imprime("Función doblar definida para callback")
+imprime("doblar(21) =", doblar(21))

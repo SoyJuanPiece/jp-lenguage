@@ -1,0 +1,14 @@
+# Fase 5: Cancelación de tareas.
+funcion largo() {
+    variable i = 0
+    mientras i < 1000000 {
+        i = i + 1
+    }
+    devuelve i
+}
+
+variable t = iniciar_tarea(largo)
+cancelar_tarea(t)
+imprime("tarea cancelada")
+esperar_tarea(t)
+imprime("espera terminada")

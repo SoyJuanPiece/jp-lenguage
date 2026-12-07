@@ -91,7 +91,7 @@ typedef struct {
 
 typedef enum {
     O_TEXTO = 1, O_LISTA, O_FUNCION, O_NATIVA, O_CELDA, O_ITER, O_DICTO, O_LIGADA,
-    O_CLASE, O_INSTANCIA, O_METODO, O_PUNTERO, O_ANFITRION, O_GENERADOR, O_TAREA
+    O_CLASE, O_INSTANCIA, O_METODO, O_PUNTERO, O_ANFITRION, O_GENERADOR, O_TAREA, O_CANAL
 } TipoObj;
 
 struct Obj {
@@ -287,6 +287,20 @@ typedef struct {
     JP_VM *vm;
     Funcion *funcion;
 } Tarea;
+
+/* Canal: cola thread-safe para comunicación entre tareas. */
+typedef struct {
+    Obj cabecera;
+    pthread_mutex_t mutex;
+    pthread_cond_t cond;
+    Valor *buffer;
+    uint32_t capacidad;
+    uint32_t frente;
+    uint32_t fondo;
+    uint32_t count;
+    int cerrado;
+    JP_VM *vm;
+} Canal;
 
 /* Un método ya ligado a su objeto: punto.mover (sin llamar todavía). */
 typedef struct {
@@ -6074,6 +6088,7 @@ void jp_vm_destroy(JP_VM *v) {
             case O_CLASE: { Clase *c = (Clase *)obj; free(c->nombres_met); free(c->metodos); break; }
              case O_ANFITRION: { Anfitrion *a = (Anfitrion *)obj; /* nombre es propiedad del registro */ break; }
              case O_TAREA: { Tarea *t = (Tarea *)obj; if (t->tiene_resultado) marcar(t->resultado); break; }
+             case O_CANAL: { Canal *c = (Canal *)obj; for (uint32_t i = 0; i < c->count; i++) marcar(c->buffer[(c->frente + i) % c->capacidad]); break; }
             default: break;
             }
             free(obj);
@@ -6965,26 +6980,44 @@ JP_Status jp_ffi_call(JP_VM *v, const char *library, const char *symbol,
 
 
 /* ----------------------------------------------------- Concurrencia (tareas) */
+/* Argumentos pasados a la tarea */
+typedef struct {
+    Tarea *tarea;
+    int argc;
+    Valor args[8];
+} TareaArgs;
+
 static void *tarea_hilo(void *arg) {
-    Tarea *t = (Tarea *)arg;
+    TareaArgs *ta = (TareaArgs *)arg;
+    Tarea *t = ta->tarea;
     JP_VM *v = t->vm;
     pthread_mutex_lock(&vm_mutex);
     vm = v;
+    JP_Value **argv = NULL;
+    if (ta->argc > 0) {
+        argv = (JP_Value **)malloc(sizeof(JP_Value *) * ta->argc);
+        for (int i = 0; i < ta->argc; i++) {
+            JP_Value *h = handle_nuevo(v, ta->args[i]);
+            argv[i] = h;
+        }
+    }
     JP_Value *resultado = NULL;
     JP_Error err;
-    JP_Status st = jp_call(v, t->funcion->nombre->datos, NULL, 0, &resultado, &err);
+    JP_Status st = jp_call(v, t->funcion->nombre->datos, (JP_Value *const *)argv, ta->argc, &resultado, &err);
+    if (argv) free(argv);
     if (st == JP_OK && resultado) {
         t->resultado = resultado->valor;
         t->tiene_resultado = 1;
     }
     t->terminada = 1;
     pthread_mutex_unlock(&vm_mutex);
+    free(ta);
     return NULL;
 }
 
 static Valor nativa_iniciar_tarea(VM *v, int argc, Valor *args) {
     if (argc < 1 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_FUNCION)
-        error_en(0, "iniciar_tarea(funcion) espera una función");
+        error_en(0, "iniciar_tarea(funcion, ...) espera una función");
     Cierre *cierre = (Cierre *)args[0].v.obj;
     Funcion *funcion = cierre->funcion;
 
@@ -6995,7 +7028,13 @@ static Valor nativa_iniciar_tarea(VM *v, int argc, Valor *args) {
     t->tiene_resultado = 0;
     t->resultado = de_nulo();
 
-    pthread_create(&t->hilo, NULL, tarea_hilo, t);
+    TareaArgs *ta = (TareaArgs *)malloc(sizeof(TareaArgs));
+    ta->tarea = t;
+    ta->argc = argc - 1;
+    if (ta->argc > 8) ta->argc = 8;
+    for (int i = 0; i < ta->argc; i++) ta->args[i] = args[1 + i];
+
+    pthread_create(&t->hilo, NULL, tarea_hilo, ta);
     return de_objeto((Obj *)t);
 }
 
@@ -7014,6 +7053,86 @@ static Valor nativa_tarea_terminada(VM *v, int argc, Valor *args) {
         error_en(0, "tarea_terminada(tarea) espera una tarea");
     Tarea *t = (Tarea *)args[0].v.obj;
     return de_bool(t->terminada);
+}
+
+
+/* ----------------------------------------------------- Canales */
+static Valor nativa_crear_canal(VM *v, int argc, Valor *args) {
+    (void)argc; (void)args;
+    uint32_t cap = 16;
+    if (argc > 0 && args[0].etiqueta == T_INT) cap = (uint32_t)args[0].v.entero;
+    if (cap < 1) cap = 1;
+    Canal *c = (Canal *)nuevo_objeto(sizeof(Canal), O_CANAL);
+    c->capacidad = cap;
+    c->buffer = (Valor *)malloc(sizeof(Valor) * cap);
+    c->frente = 0;
+    c->fondo = 0;
+    c->count = 0;
+    c->cerrado = 0;
+    c->vm = v;
+    pthread_mutex_init(&c->mutex, NULL);
+    pthread_cond_init(&c->cond, NULL);
+    return de_objeto((Obj *)c);
+}
+
+static Valor nativa_enviar(VM *v, int argc, Valor *args) {
+    if (argc < 2 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_CANAL)
+        error_en(0, "enviar(canal, valor) espera canal, valor");
+    Canal *c = (Canal *)args[0].v.obj;
+    pthread_mutex_lock(&c->mutex);
+    while (c->count >= c->capacidad && !c->cerrado) {
+        pthread_cond_wait(&c->cond, &c->mutex);
+    }
+    if (c->cerrado) {
+        pthread_mutex_unlock(&c->mutex);
+        error_en(0, "enviar: canal cerrado");
+    }
+    c->buffer[c->fondo] = args[1];
+    c->fondo = (c->fondo + 1) % c->capacidad;
+    c->count++;
+    pthread_cond_broadcast(&c->cond);
+    pthread_mutex_unlock(&c->mutex);
+    return de_nulo();
+}
+
+static Valor nativa_recibir(VM *v, int argc, Valor *args) {
+    if (argc < 1 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_CANAL)
+        error_en(0, "recibir(canal) espera un canal");
+    Canal *c = (Canal *)args[0].v.obj;
+    pthread_mutex_lock(&c->mutex);
+    while (c->count == 0 && !c->cerrado) {
+        pthread_cond_wait(&c->cond, &c->mutex);
+    }
+    if (c->count == 0) {
+        pthread_mutex_unlock(&c->mutex);
+        return de_nulo();
+    }
+    Valor val = c->buffer[c->frente];
+    c->frente = (c->frente + 1) % c->capacidad;
+    c->count--;
+    pthread_cond_broadcast(&c->cond);
+    pthread_mutex_unlock(&c->mutex);
+    return val;
+}
+
+static Valor nativa_cerrar_canal(VM *v, int argc, Valor *args) {
+    if (argc < 1 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_CANAL)
+        error_en(0, "cerrar_canal(canal) espera un canal");
+    Canal *c = (Canal *)args[0].v.obj;
+    pthread_mutex_lock(&c->mutex);
+    c->cerrado = 1;
+    pthread_cond_broadcast(&c->cond);
+    pthread_mutex_unlock(&c->mutex);
+    return de_nulo();
+}
+
+/* Cancelar tarea: marcar como terminada */
+static Valor nativa_cancelar_tarea(VM *v, int argc, Valor *args) {
+    if (argc < 1 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_TAREA)
+        error_en(0, "cancelar_tarea(tarea) espera una tarea");
+    Tarea *t = (Tarea *)args[0].v.obj;
+    t->terminada = 1;
+    return de_nulo();
 }
 
 static void instalar_nativas_estandar(JP_VM *v) {
@@ -7137,9 +7256,14 @@ static void instalar_nativas_estandar(JP_VM *v) {
     instalar_nativa("separar_patron", 2, nativa_separar_patron);
     instalar_nativa("http_get", 1, nativa_http_get);
     instalar_nativa("http_post", 2, nativa_http_post);
-    instalar_nativa("iniciar_tarea", 1, nativa_iniciar_tarea);
+    instalar_nativa("iniciar_tarea", -1, nativa_iniciar_tarea);
     instalar_nativa("esperar_tarea", 1, nativa_esperar_tarea);
     instalar_nativa("tarea_terminada", 1, nativa_tarea_terminada);
+    instalar_nativa("cancelar_tarea", 1, nativa_cancelar_tarea);
+    instalar_nativa("crear_canal", -1, nativa_crear_canal);
+    instalar_nativa("enviar", 2, nativa_enviar);
+    instalar_nativa("recibir", 1, nativa_recibir);
+    instalar_nativa("cerrar_canal", 1, nativa_cerrar_canal);
 }
 
 /* El ejecutable de línea de comandos se compila con -DJP_RUNTIME_LIB para

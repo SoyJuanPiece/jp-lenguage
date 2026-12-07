@@ -1,0 +1,24 @@
+# Fase 5: Canales (comunicación entre tareas).
+funcion productor(canal) {
+    enviar(canal, 10)
+    enviar(canal, 20)
+    enviar(canal, 30)
+    cerrar_canal(canal)
+    devuelve nulo
+}
+
+variable canal = crear_canal(4)
+variable t = iniciar_tarea(productor, canal)
+imprime("productor iniciado")
+
+variable v1 = recibir(canal)
+imprime("recibido:", v1)
+variable v2 = recibir(canal)
+imprime("recibido:", v2)
+variable v3 = recibir(canal)
+imprime("recibido:", v3)
+variable v4 = recibir(canal)
+imprime("canal cerrado, recibir:", v4)
+
+esperar_tarea(t)
+imprime("productor terminado")

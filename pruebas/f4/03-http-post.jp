@@ -1,0 +1,3 @@
+# Fase 4: HTTP POST nativo.
+variable r = http_post("https://httpbin.org/post", "nombre=JP")
+imprime("HTTP POST funciona:", longitud(r) > 0)

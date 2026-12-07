@@ -5474,6 +5474,73 @@ static Valor nativa_plataforma(VM *v, int argc, Valor *args) {
 #endif
 }
 
+/* ----------------------------------------------------- HTTP (via curl)
+ * Cliente HTTP básico usando curl del sistema. */
+static Valor nativa_http_get(VM *v, int argc, Valor *args) {
+    if (argc < 1 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_TEXTO)
+        error_en(0, "http_get(url) espera un texto");
+    Texto *url = (Texto *)args[0].v.obj;
+    char comando[4096];
+    snprintf(comando, sizeof comando, "curl -s -L '%s' 2>/dev/null", url->datos);
+    FILE *f = popen(comando, "r");
+    if (!f) error_en(0, "http_get: no se pudo ejecutar curl");
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    char chunk[4096];
+    while (fgets(chunk, sizeof chunk, f)) {
+        size_t cl = strlen(chunk);
+        if (len + cl + 1 > cap) {
+            cap = cap ? cap * 2 : 8192;
+            while (cap < len + cl + 1) cap *= 2;
+            buf = realloc(buf, cap);
+        }
+        memcpy(buf + len, chunk, cl);
+        len += cl;
+    }
+    pclose(f);
+    if (len == 0) {
+        if (buf) free(buf);
+        return de_texto(nuevo_texto(""));
+    }
+    buf[len] = '\0';
+    Texto *resultado = nuevo_texto_largo(buf, (uint32_t)len);
+    free(buf);
+    return de_texto(resultado);
+}
+
+static Valor nativa_http_post(VM *v, int argc, Valor *args) {
+    if (argc < 2 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_TEXTO)
+        error_en(0, "http_post(url, body) espera texto, texto");
+    Texto *url = (Texto *)args[0].v.obj;
+    Texto *body = (Texto *)args[1].v.obj;
+    char comando[8192];
+    snprintf(comando, sizeof comando, "curl -s -L -X POST -d '%s' '%s' 2>/dev/null", body->datos, url->datos);
+    FILE *f = popen(comando, "r");
+    if (!f) error_en(0, "http_post: no se pudo ejecutar curl");
+    char *buf = NULL;
+    size_t len = 0, cap = 0;
+    char chunk[4096];
+    while (fgets(chunk, sizeof chunk, f)) {
+        size_t cl = strlen(chunk);
+        if (len + cl + 1 > cap) {
+            cap = cap ? cap * 2 : 8192;
+            while (cap < len + cl + 1) cap *= 2;
+            buf = realloc(buf, cap);
+        }
+        memcpy(buf + len, chunk, cl);
+        len += cl;
+    }
+    pclose(f);
+    if (len == 0) {
+        if (buf) free(buf);
+        return de_texto(nuevo_texto(""));
+    }
+    buf[len] = '\0';
+    Texto *resultado = nuevo_texto_largo(buf, (uint32_t)len);
+    free(buf);
+    return de_texto(resultado);
+}
+
 /* ----------------------------------------------------- Patrones (regex)
  * Un motor de retroceso propio, sin dependencias, con el subconjunto que
  * usa JP: literales, `.`, clases `[a-z0-9_-]` con rangos y negación,
@@ -6999,6 +7066,8 @@ static void instalar_nativas_estandar(JP_VM *v) {
     instalar_nativa("encontrar_patrones", 2, nativa_encontrar_patrones);
     instalar_nativa("reemplazar_patron", 3, nativa_reemplazar_patron);
     instalar_nativa("separar_patron", 2, nativa_separar_patron);
+    instalar_nativa("http_get", 1, nativa_http_get);
+    instalar_nativa("http_post", 2, nativa_http_post);
 }
 
 /* El ejecutable de línea de comandos se compila con -DJP_RUNTIME_LIB para

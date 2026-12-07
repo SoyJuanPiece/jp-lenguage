@@ -1,0 +1,3 @@
+# Fase 4: HTTP GET nativo (via curl del sistema).
+variable r = http_get("https://httpbin.org/get")
+imprime("HTTP GET funciona:", longitud(r) > 0)

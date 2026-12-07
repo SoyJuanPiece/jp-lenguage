@@ -1,0 +1,11 @@
+# 8. Tipos doble/flotante: libm con numero y flotante.
+externo "m" {
+    funcion sqrt(x: numero) -> numero
+    funcion pow(base: numero, exp: numero) -> numero
+    funcion fabs(x: numero) -> numero
+}
+
+variable r = sqrt(2.0)
+imprime("sqrt(2) =", r)
+imprime("pow(2, 10) =", pow(2.0, 10.0))
+imprime("fabs(-3.5) =", fabs(-3.5))

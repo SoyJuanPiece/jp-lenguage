@@ -1,0 +1,7 @@
+# 10. qsort de la libc con un callback (requiere libffi, no disponible sin -DHAVE_LIBFFI).
+# Por ahora, demostramos qsort enlazado.
+externo "c" {
+    funcion qsort(base: puntero, nmemb: entero, size: entero, compar: puntero) -> entero
+}
+
+imprime("qsort enlazado:", verdadero)

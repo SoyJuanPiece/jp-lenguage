@@ -1,0 +1,12 @@
+# 9. Strings C: strlen, strcmp, strstr via FFI.
+externo "c" {
+    funcion strlen(s: texto) -> entero
+    funcion strcmp(a: texto, b: texto) -> entero
+    funcion strstr(haystack: texto, needle: texto) -> puntero
+}
+
+imprime("strlen(\"Maturín\") =", strlen("Maturín"))
+imprime("strcmp(\"abc\", \"abc\") =", strcmp("abc", "abc"))
+imprime("strcmp(\"abc\", \"xyz\") =", strcmp("abc", "xyz"))
+variable p = strstr("hola mundo", "mundo")
+imprime("strstr encontrado:", p != nulo)

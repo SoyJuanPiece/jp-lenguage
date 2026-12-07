@@ -7179,20 +7179,37 @@ static Valor nativa_http_servir(VM *v, int argc, Valor *args) {
         ssize_t leido = recv(cliente, buffer, sizeof(buffer) - 1, 0);
         if (leido <= 0) { close(cliente); continue; }
         buffer[leido] = '\0';
+        /* Leer más datos si hay Content-Length */
+        char *cl_header = strstr(buffer, "Content-Length:");
+        if (cl_header) {
+            int content_length = atoi(cl_header + 15);
+            int body_received = 0;
+            char *body_start = strstr(buffer, "\r\n\r\n");
+            if (body_start) {
+                body_start += 4;
+                body_received = leido - (body_start - buffer);
+            }
+            while (body_received < content_length && leido < (ssize_t)(sizeof(buffer) - 1)) {
+                ssize_t extra = recv(cliente, buffer + leido, sizeof(buffer) - 1 - leido, 0);
+                if (extra <= 0) break;
+                leido += extra;
+                buffer[leido] = '\0';
+                if (body_start) body_received = leido - (body_start - buffer);
+            }
+        }
 
         /* Parsear request line: "GET /path HTTP/1.1" */
         char metodo[16] = "GET";
         char ruta[1024] = "/";
-        char *linea = strtok(buffer, "\r\n");
-        if (linea) {
-            sscanf(linea, "%15s %1023s", metodo, ruta);
-        }
+        char *linea_fin = strstr(buffer, "\r\n");
+        if (linea_fin) *linea_fin = '\0';
+        sscanf(buffer, "%15s %1023s", metodo, ruta);
+        if (linea_fin) *linea_fin = '\r';
 
         /* Leer body (para POST) */
-        char *body = "";
         char *body_start = strstr(buffer, "\r\n\r\n");
-        if (body_start) body_start += 4;
-        else body_start = "";
+        if (body_start) { body_start += 4; }
+        else { body_start = ""; }
 
         pthread_mutex_lock(&vm_mutex);
         vm = v;

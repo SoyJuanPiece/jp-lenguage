@@ -12,7 +12,7 @@
 ## Pendientes (actualizado)
 - **F5** (v1.40): Concurrencia completa (tareas, canales, cancelación) ✅
 - **F6** (v2.0): Paquetes y ecosistema
-- **F7** (v2.1): Datos y números (bignums, decimal, SQLite)
+- **F7** (v2.1): SQLite via FFI ✅ — bignums y decimal pendientes
 - **F8** (v2.2): Rendimiento (AOT, GC generacional)
 - **F9** (v3.0): Interfaz y 2D (opcional)
 

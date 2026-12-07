@@ -3,11 +3,11 @@
 ## Completadas
 - **F0** (v1.35): Cimientos, medidor de cobertura ✅
 - **F1** (v1.36): Ergonomía diaria (comprensiones, rebanadas, enumerar, zip) ✅
-- **F3** (v1.37): FFI base — tipos, dlopen, callbacks C API, CI libffi ✅
+- **F3** (v1.37): FFI completo — tipos, dlopen, callbacks C API, CI libffi, 13 ejemplos ✅
+- **F4** (v1.39): HTTP nativo — http_get, http_post via curl ✅
 
 ## En progreso (WIP)
 - **F2** (v1.38): Generadores — frontend completo (lexer/parser/compiler), VM pendiente (coroutines)
-- **F4** (v1.39): Red — example HTTP via libcurl FFI, CI workflow
 
 ## Pendientes
 - **F5** (v1.40): Concurrencia (hilos, canales, cancelación)
@@ -16,8 +16,13 @@
 - **F8** (v2.2): Rendimiento (AOT, GC generacional)
 - **F9** (v3.0): Interfaz y 2D (opcional)
 
-## Bloqueadores técnicos
-- F2: VM necesita coroutines (semanas)
-- F3: Structs por valor y callbacks como punteros C requieren libffi en runtime
-- F4: Requiere libcurl en el sistema (disponible en CI)
-- F5-F9: Requieren implementación mayor (meses)
+## Lo que se puede hacer hoy
+- Scripts, automatización, CLI tools
+- Análisis de datos, estadística, matrices
+- Cálculo numérico (2.7x CPython)
+- FFI a cualquier biblioteca C (libm, libc, libcurl)
+- HTTP client (http_get, http_post)
+- IA básica (perceptrón, sigmoide)
+- Biblioteca estándar (colecciones, texto, listas)
+- Ejecutables independientes (binarios ELF)
+- Bindings Python y C API

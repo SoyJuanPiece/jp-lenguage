@@ -1,0 +1,24 @@
+# Fase 4: Aplicacion web completa en JP.
+funcion handler(metodo, ruta, cuerpo) {
+    si ruta == "/" {
+        devuelve "<html><head><title>JP Web</title></head><body><h1>Bienvenido a JP</h1><p>Un lenguaje en espanol con motor nativo en C.</p><ul><li><a href=/api>API</a></li><li><a href=/info>Info</a></li><li><a href=/form>Formulario</a></li></ul></body></html>"
+    }
+    si ruta == "/api" {
+        devuelve "lenguaje: JP, version: 1.0, motor: C nativo, velocidad: 2.7x CPython"
+    }
+    si ruta == "/info" {
+        devuelve "JP: lenguaje de programacion en espanol. Motor nativo en C sin dependencias. Soporta FFI, HTTP, concurrencia, paquetes."
+    }
+    si ruta == "/form" {
+        devuelve "<form method=POST action=/echo><input name=msg placeholder=Mensaje><button>Enviar</button></form>"
+    }
+    si metodo == "POST" {
+        si ruta == "/echo" {
+            devuelve "Recibido: " + cuerpo
+        }
+    }
+    devuelve "404: Pagina no encontrada"
+}
+
+imprime("Servidor web en http://localhost:8080")
+http_servir(8080, "handler")

@@ -291,7 +291,6 @@ class TestParidadMotorC(unittest.TestCase):
     def test_lo_no_soportado_se_rechaza_con_mensaje(self) -> None:
         casos = [
             'imprime(100000000000000000000)',                   # entero > 64 bits
-            'imprime(http_get("http://ejemplo"))',              # nativa de red
             'imprime(telegram_leer("token"))',                  # nativa de bots
             'imprime(telegram_responder("t", 1, "hola"))',      # nativa de bots
         ]

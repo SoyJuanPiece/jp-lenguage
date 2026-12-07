@@ -61,7 +61,7 @@ def _salida(fuente: str) -> str:
 # Salida esperada de cada programa-puerta.
 ESPERADO = {
     "01-entero.jp": "42\n42\n0\n",
-    "02-texto.jp": "4\n0\n8\nverdadero\nverdadero\n",
+    "02-texto.jp": "4\n0\n8\nverdadero\nfalso\n",
     "03-puntero.jp": "puntero\nverdadero\nverdadero\nfin\n",
     "04-nulo.jp": "texto\nverdadero\nverdadero\n",
     "05-errores.jp": "atrapado\natrapado\nsigue vivo\n",

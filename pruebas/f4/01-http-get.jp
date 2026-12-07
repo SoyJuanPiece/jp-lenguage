@@ -1,0 +1,17 @@
+# Fase 4: HTTP via libcurl FFI
+# En ubuntu/CI, libcurl está en /usr/lib y se carga con externo "curl".
+externo "curl" {
+    funcion curl_version() -> texto
+    funcion curl_easy_init() -> puntero
+    funcion curl_easy_cleanup(handle: puntero) -> entero
+}
+
+variable v = curl_version()
+imprime("curl version:", v)
+
+variable handle = curl_easy_init()
+imprime("handle creado:", handle != nulo)
+si handle != nulo {
+    curl_easy_cleanup(handle)
+    imprime("handle liberado")
+}

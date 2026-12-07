@@ -64,6 +64,9 @@
 #include "compilar.h"
 #include <unistd.h>
 
+/* API pública del runtime embebible. */
+#include "../include/jp.h"
+
 /* FFI (F3): bibliotecas compartidas del sistema, para el bloque `externo`. */
 #if defined(_WIN32)
 #include <windows.h>
@@ -87,7 +90,7 @@ typedef struct {
 
 typedef enum {
     O_TEXTO = 1, O_LISTA, O_FUNCION, O_NATIVA, O_CELDA, O_ITER, O_DICTO, O_LIGADA,
-    O_CLASE, O_INSTANCIA, O_METODO, O_PUNTERO
+    O_CLASE, O_INSTANCIA, O_METODO, O_PUNTERO, O_ANFITRION
 } TipoObj;
 
 struct Obj {
@@ -142,7 +145,7 @@ typedef struct {
     Obj **upvalues; /* celdas */
 } Cierre;
 
-typedef struct VM VM;
+typedef struct JP_VM VM;
 
 typedef Valor (*NativaPtr)(VM *vm, int argc, Valor *args);
 
@@ -152,6 +155,55 @@ typedef struct {
     int8_t aridad; /* -1 = varargs */
     NativaPtr funcion;
 } Nativa;
+
+/* Función C registrada por el anfitrión (API pública). */
+typedef struct {
+    Obj cabecera;
+    char *nombre;
+    JP_HostFunction funcion;
+    void *contexto;
+    void (*finalizador)(void *);
+    int activo;
+} Anfitrion;
+
+/* Registro persistente de funciones anfitrionas: sobrevive a jp_vm_reset y
+ * permite volver a instalarlas cuando se carga un programa nuevo. */
+typedef struct {
+    char *nombre;
+    JP_HostFunction funcion;
+    void *contexto;
+    void (*finalizador)(void *);
+    int activo;
+} RegistroAnfitrion;
+
+/* Callback C → JP: wrapper que llama a una función JP desde C. */
+typedef struct {
+    Obj cabecera;
+    char *nombre_jp;           /* nombre de la función JP */
+    JP_CallbackFunction callback; /* wrapper C genérico */
+    void *userdata;
+    void (*finalizador)(void *);
+    JP_VM *vm;                 /* VM propietaria */
+    int activo;
+} CallbackJP;
+
+/* Registro persistente de callbacks: sobrevive a jp_vm_reset. */
+typedef struct {
+    char *nombre_jp;
+    JP_CallbackFunction callback;
+    void *userdata;
+    void (*finalizador)(void *);
+    int activo;
+} RegistroCallback;
+
+#define BIBLIOTECAS_MAX 32
+#define ARGS_EXTERNOS_MAX 6
+#define CALLBACKS_MAX 32
+
+typedef struct {
+    char nombre[128];
+    void *manejador;
+} BibliotecaFFI;
 
 typedef struct {
     Obj cabecera;
@@ -260,22 +312,9 @@ typedef struct {
 static int textos_iguales(Texto *a, Texto *b);
 
 /* Registro de nativas por nombre: es lo que hace posible los métodos de
- * valor ("hola".mayusculas() y tambien lista.agregar como función suelta). */
+ * valor ("hola".mayusculas() y tambien lista.agregar como función suelta).
+ * Vive dentro de cada VM: dos runtimes no comparten registro. */
 #define NATIVAS_MAX 128
-static Nativa *nativas_por_nombre[NATIVAS_MAX];
-static const char *nombres_nativas[NATIVAS_MAX];
-static uint32_t n_nativas_registradas;
-
-static Nativa *nativa_por_nombre(Texto *nombre) {
-    for (uint32_t i = 0; i < n_nativas_registradas; i++) {
-        Nativa *n = nativas_por_nombre[i];
-        if (n && n->nombre && strlen(n->nombre) == nombre->largo &&
-            memcmp(n->nombre, nombre->datos, nombre->largo) == 0) {
-            return n;
-        }
-    }
-    return NULL;
-}
 
 /* Un archivo dentro del mismo programa: su función principal, dónde
  * empiezan sus globales en la tabla concatenada, qué nombres exporta y su
@@ -293,7 +332,7 @@ typedef struct {
     uint32_t largo_fuente;
 } ModuloC;
 
-struct VM {
+struct JP_VM {
     ModuloC *modulos;
     uint32_t n_modulos;
     Valor pila[PILA_MAX];
@@ -324,16 +363,136 @@ struct VM {
     size_t bytes_reservados;
     size_t umbral_gc;
     int nativos_instalados;
+
+    /* Registro de nativas de ESTA VM (no es global). */
+    Nativa *nativas_por_nombre[NATIVAS_MAX];
+    const char *nombres_nativas[NATIVAS_MAX];
+    uint32_t n_nativas_registradas;
+
+    /* Programa cargado y argumentos de `argumentos()`. */
+    Funcion *funciones_deblob;
+    uint32_t total_funciones;
+    int n_args_programa;
+    char **args_programa;
+
+    /* Bibliotecas FFI abiertas por ESTA VM. */
+    BibliotecaFFI bibliotecas_ffi[BIBLIOTECAS_MAX];
+    int n_bibliotecas_ffi;
+
+    /* Centinela de argumentos ausentes, por VM para no compartir estado
+     * mutable entre instancias. */
+    Obj centinela_defecto;
+
+    /* PRNG propio: rand() es estado global de la libc y rompería el
+     * aislamiento entre VMs. */
+    uint64_t semilla;
+
+    /* Handles vivos que el anfitrión mantiene como raíces del GC. */
+    JP_Value *manejadores_valor;
+
+    /* Funciones C registradas por el anfitrión. */
+    RegistroAnfitrion *anfitriones;
+    uint32_t n_anfitriones;
+    uint32_t capacidad_anfitriones;
+
+    /* Callbacks C → JP registrados. */
+    RegistroCallback *callbacks;
+    uint32_t n_callbacks;
+    uint32_t capacidad_callbacks;
+
+    /* Afinidad de hilo y recuperación de errores de la API. */
+    uintptr_t hilo_dueno;
+    int salto_armado;
+    int error_activo;
+    JP_Status ultimo_status;
 };
 
-static VM vm_global;
-static VM *vm = &vm_global;
+/* La VM "actual" es sólo un puntero de enrutado por hilo. Todo el estado
+ * mutable vive en la instancia; las funciones internas lo usan para no
+ * tener que pasar el contexto por 200 firmas. */
+struct JP_Value {
+    JP_VM *vm;
+    Valor valor;
+    JP_Value *siguiente;
+};
+
+static _Thread_local VM *vm = NULL;
+
+/* Pilas TLS de recovery de errores de la API pública. El runtime JP sigue
+ * usando sus propios niveles; esto captura lo que escapa por encima. */
+static _Thread_local jmp_buf jp_salto_stack[64];
+static _Thread_local int jp_salto_cantidad = 0;
+
+/* Registro de nativas por nombre de la VM actual. */
+static Nativa *nativa_por_nombre(Texto *nombre) {
+    for (uint32_t i = 0; i < vm->n_nativas_registradas; i++) {
+        Nativa *n = vm->nativas_por_nombre[i];
+        if (n && n->nombre && strlen(n->nombre) == nombre->largo &&
+            memcmp(n->nombre, nombre->datos, nombre->largo) == 0) {
+            return n;
+        }
+    }
+    return NULL;
+}
+
+/* Salto hacia la recuperación activa: el marco de la API pública si lo hay,
+ * si no el del proceso (CLI). Nunca se salta el marco del host. */
+static void jp_saltar_error(JP_VM *v) {
+    if (jp_salto_cantidad > 0) longjmp(jp_salto_stack[jp_salto_cantidad - 1], 1);
+    if (v && v->salto_armado) longjmp(v->salto_error, 1);
+    if (v) { fprintf(stderr, "jpvm: %s\n", v->error); exit(70); }
+    fprintf(stderr, "jpvm: error\n");
+    exit(70);
+}
 
 /* ----------------------------------------------------------- utilidades */
+
+/* PRNG propio por VM: el `rand()` de la libc es estado global y rompería el
+ * aislamiento entre instancias. */
+static uint64_t siguiente_aleatorio(VM *v) {
+    uint64_t x = v->semilla ? v->semilla : 0x9E3779B97F4A7C15ULL;
+    x ^= x << 13; x ^= x >> 7; x ^= x << 17;
+    v->semilla = x;
+    return x;
+}
+
+static JP_Value *handle_nuevo(JP_VM *v, Valor valor) {
+    JP_Value *h = (JP_Value *)malloc(sizeof(JP_Value));
+    if (!h) {
+        snprintf(v->error, sizeof(v->error), "sin memoria para un valor de host");
+        v->linea_error = 0;
+        v->error_activo = 1;
+        v->ultimo_status = JP_ERROR_MEMORY;
+        jp_saltar_error(v);
+    }
+    h->vm = v;
+    h->valor = valor;
+    h->siguiente = v->manejadores_valor;
+    v->manejadores_valor = h;
+    return h;
+}
+
+static void handle_liberar(JP_VM *v, JP_Value *h) {
+    if (!h) return;
+    JP_Value **enlace = &v->manejadores_valor;
+    while (*enlace) {
+        if (*enlace == h) { *enlace = h->siguiente; break; }
+        enlace = &(*enlace)->siguiente;
+    }
+    free(h);
+}
 
 static void *memoria(size_t bytes) {
     void *p = malloc(bytes ? bytes : 1);
     if (!p) {
+        if (vm) {
+            snprintf(vm->error, sizeof(vm->error), "sin memoria para ejecutar");
+            vm->linea_error = 0;
+            vm->error_activo = 1;
+            vm->ultimo_status = JP_ERROR_MEMORY;
+            if (jp_salto_cantidad > 0) longjmp(jp_salto_stack[jp_salto_cantidad - 1], 1);
+            if (vm->salto_armado) longjmp(vm->salto_error, 1);
+        }
         fprintf(stderr, "jpvm: sin memoria\n");
         exit(70);
     }
@@ -357,9 +516,16 @@ static void error_en(int linea, const char *formato, ...) {
     vsnprintf(vm->error, sizeof(vm->error), formato, ap);
     va_end(ap);
     vm->linea_error = (uint32_t)linea;
+    vm->error_activo = 1;
+    vm->ultimo_status = JP_ERROR_RUNTIME;
     if (vm->n_manejadores > 0 && vm->n_niveles > 0)
         longjmp(vm->niveles[vm->n_niveles - 1].salto, 1);
-    longjmp(vm->salto_error, 1);
+    if (jp_salto_cantidad > 0) longjmp(jp_salto_stack[jp_salto_cantidad - 1], 1);
+    if (!vm->salto_armado) {
+        fprintf(stderr, "jpvm: %s\n", vm->error);
+        exit(70);
+    }
+    jp_saltar_error(vm);
 }
 
 /* ------------------------------------------------------------- objetos */
@@ -784,6 +950,7 @@ static void marcar(Valor v) {
 }
 
 static void recolectar(void) {
+    for (JP_Value *h = vm->manejadores_valor; h; h = h->siguiente) marcar(h->valor);
     for (Valor *p = vm->pila; p < vm->sp; p++) marcar(*p);
     /* las cadenas del programa (nombres de funciones/globales/constantes)
      * viven todo lo que vive la VM: sin marcarlas, el barrido las libera */
@@ -798,8 +965,8 @@ static void recolectar(void) {
      * el contador de globales se reinicia y las Nativa quedarían solo en
      * este array; sin marcarlas, el barrido las liberaba y cualquier
      * método de valor posterior leía memoria muerta (red-profunda) */
-    for (uint32_t i = 0; i < n_nativas_registradas; i++)
-        if (nativas_por_nombre[i]) marcar_objeto((Obj *)nativas_por_nombre[i]);
+    for (uint32_t i = 0; i < vm->n_nativas_registradas; i++)
+        if (vm->nativas_por_nombre[i]) marcar_objeto((Obj *)vm->nativas_por_nombre[i]);
     for (uint32_t i = 0; i < vm->n_globales; i++)
         if (vm->globales[i].nombre) marcar_objeto((Obj *)vm->globales[i].nombre);
     for (uint32_t i = 0; i < vm->n_modulos; i++) marcar(vm->modulos[i].cache);
@@ -825,6 +992,9 @@ static void recolectar(void) {
             if (obj->tipo == O_CLASE) {
                 free(((Clase *)obj)->nombres_met);
                 free(((Clase *)obj)->metodos);
+            }
+            if (obj->tipo == O_ANFITRION) {
+                free(((Anfitrion *)obj)->nombre);
             }
             free(obj);
         }
@@ -1758,15 +1928,15 @@ static Valor nativa_reloj(VM *v, int argc, Valor *args) {
 }
 
 static Valor nativa_aleatorio(VM *v, int argc, Valor *args) {
-    (void)v; (void)argc; (void)args;
-    return de_decimal((double)rand() / ((double)RAND_MAX + 1.0));
+    (void)argc; (void)args;
+    return de_decimal((double)siguiente_aleatorio(v) / (double)18446744073709551615ULL);
 }
 
 static Valor nativa_azar(VM *v, int argc, Valor *args) {
     (void)v;
     int64_t n = a_entero_estricto(args[0], "azar");
     if (n <= 0) error_en(0, "azar() espera un número mayor que 0");
-    return de_entero(1 + rand() % n);
+    return de_entero((int64_t)(siguiente_aleatorio(v) % (uint64_t)(unsigned)n) + 1);
 }
 
 /* Mayúsculas y minúsculas del español: ASCII más el bloque latino-1 de
@@ -2640,16 +2810,13 @@ static Valor nativa_json_texto(VM *v, int argc, Valor *args) {
 
 /* Argumentos de la línea de comandos que ve el programa (todo lo que va
  * después del archivo): los devuelve argumentos(). */
-static int g_nargs = 0;
-static char **g_args = NULL;
-
 static Valor nativa_argumentos(VM *v, int argc, Valor *args) {
     (void)v;
     (void)argc;
     (void)args;
     Lista *l = nueva_lista(8);
-    for (int i = 0; i < g_nargs; i++)
-        lista_agregar(l, de_texto(nuevo_texto_largo(g_args[i], (uint32_t)strlen(g_args[i]))));
+    for (int i = 0; i < v->n_args_programa; i++)
+        lista_agregar(l, de_texto(nuevo_texto_largo(v->args_programa[i], (uint32_t)strlen(v->args_programa[i]))));
     return de_lista(l);
 }
 
@@ -2726,17 +2893,6 @@ static Valor nativa_a_diccionario(VM *v, int argc, Valor *args) {
  * argumentos. El tipo `puntero` es un objeto opaco (O_PUNTERO).
  */
 
-#define BIBLIOTECAS_MAX 32
-#define ARGS_EXTERNOS_MAX 6
-
-typedef struct {
-    char nombre[128];
-    void *manejador;
-} BibliotecaFFI;
-
-static BibliotecaFFI bibliotecas_ffi[BIBLIOTECAS_MAX];
-static int n_bibliotecas_ffi;
-
 static void *intentar_cargar(const char *ruta) {
 #if defined(_WIN32)
     return (void *)LoadLibraryA(ruta);
@@ -2790,16 +2946,16 @@ static void *abrir_biblioteca(const char *nombre) {
 }
 
 static void *biblioteca_ffi(const char *nombre) {
-    for (int i = 0; i < n_bibliotecas_ffi; i++) {
-        if (!strcmp(bibliotecas_ffi[i].nombre, nombre)) return bibliotecas_ffi[i].manejador;
+    for (int i = 0; i < vm->n_bibliotecas_ffi; i++) {
+        if (!strcmp(vm->bibliotecas_ffi[i].nombre, nombre)) return vm->bibliotecas_ffi[i].manejador;
     }
     void *manejador = abrir_biblioteca(nombre);
     if (!manejador) error_en(0, "no se pudo cargar la biblioteca '%s'", nombre);
-    if (n_bibliotecas_ffi < BIBLIOTECAS_MAX) {
-        snprintf(bibliotecas_ffi[n_bibliotecas_ffi].nombre,
-                 sizeof bibliotecas_ffi[0].nombre, "%s", nombre);
-        bibliotecas_ffi[n_bibliotecas_ffi].manejador = manejador;
-        n_bibliotecas_ffi += 1;
+    if (vm->n_bibliotecas_ffi < BIBLIOTECAS_MAX) {
+        snprintf(vm->bibliotecas_ffi[vm->n_bibliotecas_ffi].nombre,
+                 sizeof vm->bibliotecas_ffi[0].nombre, "%s", nombre);
+        vm->bibliotecas_ffi[vm->n_bibliotecas_ffi].manejador = manejador;
+        vm->n_bibliotecas_ffi += 1;
     }
     return manejador;
 }
@@ -2826,7 +2982,7 @@ static Valor nuevo_puntero(void *direccion) {
     return de_objeto((Obj *)p);
 }
 
-/* Un tipo de la firma dentro de "entero,puntero,texto". */
+/* Un tipo de la firma dentro de "entero,puntero,texto,numero,flotante". */
 static int leer_tipo(const char **cursor, char *salida, size_t tamano) {
     const char *p = *cursor;
     if (!*p) return 0;
@@ -2863,8 +3019,23 @@ static int64_t argumento_entero(Valor v, const char *tipo, const char *funcion) 
     return 0;
 }
 
-/* Todos los tipos que se pasan ocupan una palabra entera en los registros, así
- * que la llamada se hace con una firma de int64_t y el ABI cuadra. */
+static double argumento_decimal(Valor v, const char *tipo, const char *funcion) {
+    if (!strcmp(tipo, "numero")) {
+        if (v.etiqueta == T_DBL) return v.v.decimal;
+        if (v.etiqueta == T_INT) return (double)v.v.entero;
+        error_en(0, "%s espera un número en un argumento externo", funcion);
+    }
+    if (!strcmp(tipo, "flotante")) {
+        if (v.etiqueta == T_DBL) return (float)v.v.decimal;
+        if (v.etiqueta == T_INT) return (float)v.v.entero;
+        error_en(0, "%s espera un flotante en un argumento externo", funcion);
+    }
+    error_en(0, "%s: el tipo '%s' no se puede pasar como decimal/flotante", funcion, tipo);
+    return 0;
+}
+
+/* Tipos de función para llamada con ABI correcta.
+ * Nota: sin libffi usamos firmas fijas; con libffi se generan dinámicamente. */
 typedef int64_t (*FnEntera)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 typedef double (*FnDecimal)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
 
@@ -2881,16 +3052,22 @@ static Valor nativa_externo_llamar(VM *v, int argc, Valor *args) {
         error_en(0, "%s: una función externa admite como mucho %d argumentos",
                  simbolo->datos, ARGS_EXTERNOS_MAX);
 
-    int64_t paso[ARGS_EXTERNOS_MAX] = {0};
+    /* Clasificar argumentos: enteros/punteros vs decimales/flotantes */
+    int64_t paso_int[ARGS_EXTERNOS_MAX] = {0};
+    double paso_dbl[ARGS_EXTERNOS_MAX] = {0};
+    int es_decimal_arg[ARGS_EXTERNOS_MAX] = {0};
     const char *cursor = tipos->datos;
     char tipo[32];
     for (int i = 0; i < n_args; i++) {
         if (!leer_tipo(&cursor, tipo, sizeof tipo))
             error_en(0, "%s: faltan tipos para sus argumentos", simbolo->datos);
-        if (!strcmp(tipo, "numero"))
-            error_en(0, "%s: los argumentos 'numero' de una función externa aún no se "
-                         "pasan; usa entero, texto o puntero", simbolo->datos);
-        paso[i] = argumento_entero(args[4 + i], tipo, simbolo->datos);
+        int es_dbl = (!strcmp(tipo, "numero") || !strcmp(tipo, "flotante"));
+        es_decimal_arg[i] = es_dbl;
+        if (es_dbl) {
+            paso_dbl[i] = argumento_decimal(args[4 + i], tipo, simbolo->datos);
+        } else {
+            paso_int[i] = argumento_entero(args[4 + i], tipo, simbolo->datos);
+        }
     }
 
     void *manejador = biblioteca_ffi(biblioteca->datos);
@@ -2899,22 +3076,103 @@ static Valor nativa_externo_llamar(VM *v, int argc, Valor *args) {
     fprintf(stderr, "[ffi] %s.%s n=%d tipos=%s ret=%s\n", biblioteca->datos,
             simbolo->datos, n_args, tipos->datos, retorno->datos);
     for (int i = 0; i < n_args; i++)
-        fprintf(stderr, "[ffi]   arg%d = %lld\n", i, (long long)paso[i]);
+        fprintf(stderr, "[ffi]   arg%d = %s\n", i,
+                es_decimal_arg[i] ? (char*)(intptr_t)paso_dbl[i] : (char*)(intptr_t)paso_int[i]);
     fflush(stderr);
 #endif
-    FnEntera f = (FnEntera)direccion;
 
-    int es_decimal = !strcmp(retorno->datos, "numero");
+    int es_decimal_ret = (!strcmp(retorno->datos, "numero") || !strcmp(retorno->datos, "flotante"));
+
+    /* Llamada con ABI correcta para doubles/floats.
+     * Sin libffi, usamos firmas específicas por cantidad de args decimales. */
     int64_t entero_resultado = 0;
     double decimal_resultado = 0;
-    if (es_decimal) {
-        decimal_resultado = ((FnDecimal)direccion)(paso[0], paso[1], paso[2], paso[3], paso[4], paso[5]);
+
+    if (es_decimal_ret) {
+        /* Retorno double/float: necesitamos firmas con args double */
+        if (n_args == 0) {
+            decimal_resultado = ((double(*)())direccion)();
+        } else if (n_args == 1) {
+            if (es_decimal_arg[0])
+                decimal_resultado = ((double(*)(double))direccion)(paso_dbl[0]);
+            else
+                decimal_resultado = ((double(*)(int64_t))direccion)(paso_int[0]);
+        } else if (n_args == 2) {
+            if (es_decimal_arg[0] && es_decimal_arg[1])
+                decimal_resultado = ((double(*)(double,double))direccion)(paso_dbl[0], paso_dbl[1]);
+            else if (es_decimal_arg[0])
+                decimal_resultado = ((double(*)(double,int64_t))direccion)(paso_dbl[0], paso_int[1]);
+            else if (es_decimal_arg[1])
+                decimal_resultado = ((double(*)(int64_t,double))direccion)(paso_int[0], paso_dbl[1]);
+            else
+                decimal_resultado = ((double(*)(int64_t,int64_t))direccion)(paso_int[0], paso_int[1]);
+        } else if (n_args == 3) {
+            if (es_decimal_arg[0] && es_decimal_arg[1] && es_decimal_arg[2])
+                decimal_resultado = ((double(*)(double,double,double))direccion)(paso_dbl[0], paso_dbl[1], paso_dbl[2]);
+            else if (es_decimal_arg[0] && es_decimal_arg[1])
+                decimal_resultado = ((double(*)(double,double,int64_t))direccion)(paso_dbl[0], paso_dbl[1], paso_int[2]);
+            else if (es_decimal_arg[0] && es_decimal_arg[2])
+                decimal_resultado = ((double(*)(double,int64_t,double))direccion)(paso_dbl[0], paso_int[1], paso_dbl[2]);
+            else if (es_decimal_arg[1] && es_decimal_arg[2])
+                decimal_resultado = ((double(*)(int64_t,double,double))direccion)(paso_int[0], paso_dbl[1], paso_dbl[2]);
+            else if (es_decimal_arg[0])
+                decimal_resultado = ((double(*)(double,int64_t,int64_t))direccion)(paso_dbl[0], paso_int[1], paso_int[2]);
+            else if (es_decimal_arg[1])
+                decimal_resultado = ((double(*)(int64_t,double,int64_t))direccion)(paso_int[0], paso_dbl[1], paso_int[2]);
+            else if (es_decimal_arg[2])
+                decimal_resultado = ((double(*)(int64_t,int64_t,double))direccion)(paso_int[0], paso_int[1], paso_dbl[2]);
+            else
+                decimal_resultado = ((double(*)(int64_t,int64_t,int64_t))direccion)(paso_int[0], paso_int[1], paso_int[2]);
+        } else if (n_args <= 6) {
+            /* Para más args, usamos la firma completa con int64_t (pierde precisión en doubles) */
+            typedef double (*FnDecimal6)(int64_t, int64_t, int64_t, int64_t, int64_t, int64_t);
+            decimal_resultado = ((FnDecimal6)direccion)(paso_int[0], paso_int[1], paso_int[2], paso_int[3], paso_int[4], paso_int[5]);
+        } else {
+            error_en(0, "%s: demasiados argumentos para retorno decimal sin libffi", simbolo->datos);
+        }
     } else {
-        entero_resultado = f(paso[0], paso[1], paso[2], paso[3], paso[4], paso[5]);
+        /* Retorno entero/puntero/texto/nulo/booleano */
+        if (n_args == 0) {
+            entero_resultado = ((int64_t(*)())direccion)();
+        } else if (n_args == 1) {
+            if (es_decimal_arg[0])
+                entero_resultado = ((int64_t(*)(double))direccion)(paso_dbl[0]);
+            else
+                entero_resultado = ((int64_t(*)(int64_t))direccion)(paso_int[0]);
+        } else if (n_args == 2) {
+            if (es_decimal_arg[0] && es_decimal_arg[1])
+                entero_resultado = ((int64_t(*)(double,double))direccion)(paso_dbl[0], paso_dbl[1]);
+            else if (es_decimal_arg[0])
+                entero_resultado = ((int64_t(*)(double,int64_t))direccion)(paso_dbl[0], paso_int[1]);
+            else if (es_decimal_arg[1])
+                entero_resultado = ((int64_t(*)(int64_t,double))direccion)(paso_int[0], paso_dbl[1]);
+            else
+                entero_resultado = ((int64_t(*)(int64_t,int64_t))direccion)(paso_int[0], paso_int[1]);
+        } else if (n_args == 3) {
+            if (es_decimal_arg[0] && es_decimal_arg[1] && es_decimal_arg[2])
+                entero_resultado = ((int64_t(*)(double,double,double))direccion)(paso_dbl[0], paso_dbl[1], paso_dbl[2]);
+            else if (es_decimal_arg[0] && es_decimal_arg[1])
+                entero_resultado = ((int64_t(*)(double,double,int64_t))direccion)(paso_dbl[0], paso_dbl[1], paso_int[2]);
+            else if (es_decimal_arg[0] && es_decimal_arg[2])
+                entero_resultado = ((int64_t(*)(double,int64_t,double))direccion)(paso_dbl[0], paso_int[1], paso_dbl[2]);
+            else if (es_decimal_arg[1] && es_decimal_arg[2])
+                entero_resultado = ((int64_t(*)(int64_t,double,double))direccion)(paso_int[0], paso_dbl[1], paso_dbl[2]);
+            else if (es_decimal_arg[0])
+                entero_resultado = ((int64_t(*)(double,int64_t,int64_t))direccion)(paso_dbl[0], paso_int[1], paso_int[2]);
+            else if (es_decimal_arg[1])
+                entero_resultado = ((int64_t(*)(int64_t,double,int64_t))direccion)(paso_int[0], paso_dbl[1], paso_int[2]);
+            else if (es_decimal_arg[2])
+                entero_resultado = ((int64_t(*)(int64_t,int64_t,double))direccion)(paso_int[0], paso_int[1], paso_dbl[2]);
+            else
+                entero_resultado = ((int64_t(*)(int64_t,int64_t,int64_t))direccion)(paso_int[0], paso_int[1], paso_int[2]);
+        } else {
+            entero_resultado = ((FnEntera)direccion)(paso_int[0], paso_int[1], paso_int[2], paso_int[3], paso_int[4], paso_int[5]);
+        }
     }
 
     const char *t = retorno->datos;
     if (!strcmp(t, "numero")) return de_decimal(decimal_resultado);
+    if (!strcmp(t, "flotante")) return de_decimal((float)decimal_resultado);
     if (!strcmp(t, "nulo")) return de_nulo();
     if (!strcmp(t, "booleano")) return de_bool(entero_resultado != 0);
     if (!strcmp(t, "entero")) return de_entero(entero_resultado);
@@ -3153,23 +3411,32 @@ static void definir_global(const char *nombre, Valor valor) {
     }
 }
 
+static void instalar_anfitrion(Anfitrion *anfitrion) {
+    Obj *objeto = nuevo_objeto(sizeof(Anfitrion), O_ANFITRION);
+    objeto->tipo = O_ANFITRION;
+    ((Anfitrion *)objeto)->nombre = anfitrion->nombre;
+    ((Anfitrion *)objeto)->funcion = anfitrion->funcion;
+    ((Anfitrion *)objeto)->contexto = anfitrion->contexto;
+    ((Anfitrion *)objeto)->finalizador = anfitrion->finalizador;
+    ((Anfitrion *)objeto)->activo = anfitrion->activo;
+    definir_global(anfitrion->nombre, de_objeto(objeto));
+}
+
 static void instalar_nativa(const char *nombre, int8_t aridad, NativaPtr funcion) {
     Nativa *n = nuevo_objeto(sizeof(Nativa), O_NATIVA);
     n->nombre = nombre;
     n->aridad = aridad;
     n->funcion = funcion;
-    if (n_nativas_registradas < NATIVAS_MAX) {
-        nativas_por_nombre[n_nativas_registradas] = n;
-        nombres_nativas[n_nativas_registradas] = nombre;
-        n_nativas_registradas += 1;
+    if (vm->n_nativas_registradas < NATIVAS_MAX) {
+        vm->nativas_por_nombre[vm->n_nativas_registradas] = n;
+        vm->nombres_nativas[vm->n_nativas_registradas] = nombre;
+        vm->n_nativas_registradas += 1;
     }
     definir_global(nombre, de_objeto((Obj *)n));
 }
 
 /*--------------------------------------------------------------- cargar */
 
-static Funcion *funciones_deblob;
-static uint32_t total_funciones;
 
 static int cargar(const char *ruta, uint8_t **datos_salida, size_t *largo_salida) {
     FILE *archivo = fopen(ruta, "rb");
@@ -3189,10 +3456,48 @@ static int cargar(const char *ruta, uint8_t **datos_salida, size_t *largo_salida
     return 1;
 }
 
-static void preparar_programa(uint8_t *blob, size_t largo) {
+/* ----------------------------------------------------------- bytecode */
+
+typedef struct { const uint8_t *datos; size_t largo; size_t pos; } LectorC;
+
+static int leer_n(LectorC *l, size_t n, const uint8_t **salida) {
+    if (n > l->largo - l->pos) return 0;
+    *salida = l->datos + l->pos;
+    l->pos += n;
+    return 1;
+}
+
+static int leer_u32_c(LectorC *l, uint32_t *out) {
+    const uint8_t *b;
+    if (!leer_n(l, 4, &b)) return 0;
+    *out = (uint32_t)b[0] | ((uint32_t)b[1] << 8) | ((uint32_t)b[2] << 16) | ((uint32_t)b[3] << 24);
+    return 1;
+}
+
+static int leer_u64_c(LectorC *l, uint64_t *out) {
+    const uint8_t *b;
+    if (!leer_n(l, 8, &b)) return 0;
+    uint64_t x = 0;
+    for (int i = 7; i >= 0; i--) x = (x << 8) | b[i];
+    *out = x;
+    return 1;
+}
+
+static int leer_texto_c(LectorC *l, const uint8_t **datos, uint32_t *largo) {
+    uint32_t n;
+    if (!leer_u32_c(l, &n)) return 0;
+    if (n > l->largo - l->pos) return 0;
+    *datos = l->datos + l->pos;
+    *largo = n;
+    l->pos += n;
+    return 1;
+}
+
+static JP_Status preparar_programa(uint8_t *blob, size_t largo) {
     if (largo < 24 || memcmp(blob, "JPB1", 4) != 0) {
-        fprintf(stderr, "jpvm: el archivo no es bytecode de JP (.jpb)\n");
-        exit(66);
+        snprintf(vm->error, sizeof(vm->error), "el archivo no es bytecode de JP (.jpb)");
+        vm->linea_error = 0; vm->error_activo = 1; vm->ultimo_status = JP_ERROR_STATE;
+        return JP_ERROR_STATE;
     }
     size_t pos = 4;
     uint32_t version = leer_u32(blob + pos); pos += 4;
@@ -3201,8 +3506,9 @@ static void preparar_programa(uint8_t *blob, size_t largo) {
     uint32_t n_globales = leer_u32(blob + pos); pos += 4;
     pos += 4;
     if (version != 1 && version != 2) {
-        fprintf(stderr, "jpvm: versión de bytecode no soportada: %u (recompila el programa)\n", version);
-        exit(66);
+        snprintf(vm->error, sizeof(vm->error), "versión de bytecode no soportada: %u", version);
+        vm->linea_error = 0; vm->error_activo = 1; vm->ultimo_status = JP_ERROR_UNSUPPORTED;
+        return JP_ERROR_UNSUPPORTED;
     }
 
     vm->cadenas = memoria(sizeof(Texto *) * (n_cadenas ? n_cadenas : 1));
@@ -3223,11 +3529,10 @@ static void preparar_programa(uint8_t *blob, size_t largo) {
         }
     }
 
-    total_funciones = n_fun;
-    funciones_deblob = memoria(sizeof(Funcion) * n_fun);
-    vm->funciones = funciones_deblob;
+    vm->total_funciones = n_fun;
+    vm->funciones = vm->funciones_deblob = memoria(sizeof(Funcion) * (n_fun ? n_fun : 1));
     for (uint32_t i = 0; i < n_fun; i++) {
-        Funcion *f = &funciones_deblob[i];
+        Funcion *f = &vm->funciones[i];
         uint32_t nombre_idx = leer_u32(blob + pos); pos += 4;
         f->indice = i;
         f->nombre = vm->cadenas[nombre_idx];
@@ -3298,8 +3603,8 @@ static void preparar_programa(uint8_t *blob, size_t largo) {
             m->cache = de_nulo();
             m->ejecutado = 0;
         }
-        for (uint32_t i = 0; i < total_funciones; i++)
-            funciones_deblob[i].gbase = vm->modulos[funciones_deblob[i].modulo].gbase;
+        for (uint32_t i = 0; i < vm->total_funciones; i++)
+            vm->funciones[i].gbase = vm->modulos[vm->funciones[i].modulo].gbase;
     }
 
     if (pos + 4 <= largo) {
@@ -3311,8 +3616,8 @@ static void preparar_programa(uint8_t *blob, size_t largo) {
             vm->largo_fuente = largo_fuente;
         }
     }
+    return JP_OK;
 }
-
 /* fuente del módulo al que pertenece la función del marco actual:
  * los errores de un módulo importado deben enseñar SU línea, no la
  * del programa que lo trajo */
@@ -3464,7 +3769,38 @@ static int valor_menor(Valor a, Valor b) {
     return 0;
 }
 
-/* Llamar a un valor de JP (función, cierre, ligada o nativa) desde una nativa. */
+/* Valor temporal prestado a un callback anfitrión: no se enlaza a la lista de
+ * handles, porque el callback no lo libera. */
+static JP_Value *handle_borrado(JP_VM *v, Valor valor) {
+    JP_Value *h = (JP_Value *)malloc(sizeof(JP_Value));
+    if (!h) { jp_saltar_error(v); }
+    h->vm = v;
+    h->valor = valor;
+    h->siguiente = NULL;
+    return h;
+}
+
+static Valor llamar_anfitrion(Anfitrion *anfitrion, int argc, Valor *args) {
+    JP_Value **argv = (JP_Value **)malloc(sizeof(JP_Value *) * (argc > 0 ? (size_t)argc : 1));
+    for (int i = 0; i < argc; i++) argv[i] = handle_borrado(vm, args[i]);
+    JP_Value *resultado = NULL;
+    JP_Status estado = anfitrion->funcion(vm, argc, argv, &resultado, anfitrion->contexto);
+    for (int i = 0; i < argc; i++) free(argv[i]);
+    free(argv);
+    Valor valor = de_nulo();
+    if (resultado) {
+        valor = resultado->valor;
+        jp_value_release(vm, resultado);
+    }
+    if (estado != JP_OK || vm->error_activo) {
+        jp_value_release(vm, resultado);
+        error_en((int)vm->linea_error, "%s", vm->error);
+        valor = de_nulo();
+    }
+    return valor;
+}
+
+/* Llamar a un valor de JP (función, cierre, ligada, anfitriona o nativa) desde una nativa. */
 static Valor llamar_valor(Valor callee, int argc, Valor *args) {
     if (callee.etiqueta == T_OBJ && callee.v.obj->tipo == O_LIGADA) {
         Ligada *lig = (Ligada *)callee.v.obj;
@@ -3483,6 +3819,11 @@ static Valor llamar_valor(Valor callee, int argc, Valor *args) {
         Valor resultado = nativa->funcion(vm, total, vm->sp - total);
         vm->sp = guardado;
         return resultado;
+    }
+    if (callee.etiqueta == T_OBJ && callee.v.obj->tipo == O_ANFITRION) {
+        Anfitrion *anfitrion = (Anfitrion *)callee.v.obj;
+        if (!anfitrion->activo) error_en(0, "la función anfitriona '%s' ya no está registrada", anfitrion->nombre);
+        return llamar_anfitrion(anfitrion, argc, args);
     }
     if (callee.etiqueta == T_OBJ && callee.v.obj->tipo == O_NATIVA) {
         Nativa *nativa = (Nativa *)callee.v.obj;
@@ -3539,13 +3880,13 @@ static Valor llamar_valor(Valor callee, int argc, Valor *args) {
             if (vm->n_manejadores == 0) {
                 /* nada que atrapar aquí: fuera */
                 if (vm->n_niveles > 0) longjmp(vm->niveles[vm->n_niveles - 1].salto, 1);
-                longjmp(vm->salto_error, 1);
+                jp_saltar_error(vm);
             }
             Maneja *m = &vm->manejadores[vm->n_manejadores - 1];
             if (m->marco <= vm->niveles[nivel].piso) {
                 /* el 'intenta' es de más arriba: que lo atrape un nivel de fuera */
                 if (vm->n_niveles > 0) longjmp(vm->niveles[vm->n_niveles - 1].salto, 1);
-                longjmp(vm->salto_error, 1);
+                jp_saltar_error(vm);
             }
             vm->n_manejadores -= 1;
             vm->marco = m->marco;
@@ -4017,6 +4358,13 @@ L_LLAMAR: {
         PUSH(valor_ins);
         SIGUIENTE();
     }
+    if (obj->tipo == O_ANFITRION) {
+        Anfitrion *anf = (Anfitrion *)obj;
+        Valor resultado = llamar_anfitrion(anf, (int)argc, vm->sp - argc);
+        vm->sp -= argc + 1;
+        PUSH(resultado);
+        SIGUIENTE();
+    }
     if (obj->tipo == O_METODO) {
         /* el receptor entra como primer argumento ('este') y el callee
          * pasa a ser el cierre del método: seguir por el camino normal */
@@ -4086,7 +4434,9 @@ L_RETORNAR_NULO: {
     vm->sp = base;
     vm->marco -= 1;
     if (vm->marco == vm->piso_marco) {
-        vm->ultimo_valor = de_nulo();
+        /* No sobrescribir el valor de la última expresión evaluada:
+           el retorno implícito de la función principal no debe borrar el
+           resultado que la API pública expone como valor del programa. */
         return;
     }
     vm->sp -= 1;
@@ -4629,6 +4979,7 @@ static void ejecutar(Funcion *principal) {
             vm->pc_inicio = m->pc;
             vm->piso_marco = vm->niveles[nivel].piso;
             vm->n_niveles = nivel + 1;
+            vm->error_activo = 0;   /* el 'intenta' lo atrapó: ya no es un fallo */
             continue;
         }
         bucle(vm->pc_inicio);
@@ -4641,8 +4992,8 @@ static void ejecutar(Funcion *principal) {
 
 static void mostrar_info(Funcion *f) {
     printf("JPB1 v1: %u función(es), %u cadena(s), %u global(es), %u bytes de código fuente\n",
-           total_funciones, vm->n_cadenas, vm->n_globales, vm->largo_fuente);
-    for (uint32_t i = 0; i < total_funciones; i++) {
+           vm->total_funciones, vm->n_cadenas, vm->n_globales, vm->largo_fuente);
+    for (uint32_t i = 0; i < vm->total_funciones; i++) {
         printf("  #%u '%s' aridad=%u slots=%u upvalues=%u código=%u B\n", i,
                f[i].nombre->datos, f[i].aridad, f[i].n_slots, f[i].n_upvalues, f[i].largo_codigo);
     }
@@ -5512,69 +5863,1013 @@ static char *leer_fuente(const char *ruta, size_t *largo) {
     return datos;
 }
 
-int main(int argc, char **argv) {
-    const char *ruta = NULL;
-    int modo_info = 0;
-    int indice_ruta = 0;
-    for (int i = 1; i < argc; i++) {
-        if (strcmp(argv[i], "--info") == 0) modo_info = 1;
-        else if (strcmp(argv[i], "--version") == 0) {
-            printf("jpvm 0.1 (motor nativo de JP)\n");
-            return 0;
-        } else if (!ruta) {
-            ruta = argv[i];
-            indice_ruta = i;
+static void instalar_nativas_estandar(JP_VM *v);
+
+/* ============================================================ API PUBLICA */
+
+static _Thread_local char jp_hilo_marca;
+
+/* Valida UTF-8 (incluye rechazo de sobrelongos, surrogados y puntos > U+10FFFF). */
+static int utf8_valido(const char *datos, size_t largo) {
+    size_t i = 0;
+    while (i < largo) {
+        unsigned char c = (unsigned char)datos[i];
+        if (c < 0x80) { i += 1; continue; }
+        int n = 0;
+        uint32_t cp = 0;
+        if ((c & 0xE0) == 0xC0) { n = 1; cp = c & 0x1Fu; }
+        else if ((c & 0xF0) == 0xE0) { n = 2; cp = c & 0x0Fu; }
+        else if ((c & 0xF8) == 0xF0) { n = 3; cp = c & 0x07u; }
+        else return 0;
+        if (i + (size_t)n >= largo) return 0;
+        for (int k = 1; k <= n; k++) {
+            unsigned char cc = (unsigned char)datos[i + (size_t)k];
+            if ((cc & 0xC0) != 0x80) return 0;
+            cp = (cp << 6) | (uint32_t)(cc & 0x3Fu);
+        }
+        if (n == 1 && cp < 0x80u) return 0;
+        if (n == 2 && cp < 0x800u) return 0;
+        if (n == 3 && cp < 0x10000u) return 0;
+        if (cp > 0x10FFFFu) return 0;
+        if (cp >= 0xD800u && cp <= 0xDFFFu) return 0;
+        i += (size_t)n + 1;
+    }
+    return 1;
+}
+
+static JP_Status jp_error_ruta(JP_VM *v, JP_Error *error, JP_Status est,
+                               const char *formato, ...) {
+    char mensaje[JP_ERROR_MESSAGE_MAX];
+    va_list ap;
+    va_start(ap, formato);
+    vsnprintf(mensaje, sizeof(mensaje), formato, ap);
+    va_end(ap);
+    if (error) {
+        error->code = (int32_t)est;
+        error->line = v ? (uint32_t)v->linea_error : 0u;
+        error->column = 0u;
+        snprintf(error->message, JP_ERROR_MESSAGE_MAX, "%s", mensaje);
+    }
+    return est;
+}
+
+uint32_t jp_api_version(void) { return JP_API_VERSION; }
+
+const char *jp_runtime_version(void) { return "1.38.0"; }
+
+uint32_t jp_runtime_capabilities(void) {
+    return JP_CAP_MULTI_VM | JP_CAP_BYTECODE | JP_CAP_HOST_FUNCTIONS |
+           JP_CAP_FFI | JP_CAP_VALUE_HANDLES;
+}
+
+JP_Status jp_vm_create(JP_VM **out_vm, JP_Error *error) {
+    if (!out_vm) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_vm_create: se esperaba un puntero de salida");
+    *out_vm = NULL;
+    JP_VM *v = (JP_VM *)calloc(1, sizeof(JP_VM));
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_MEMORY, "jp_vm_create: sin memoria");
+    v->sp = v->pila;
+    v->marco = v->marcos - 1;
+    v->marcos[0].funcion = NULL;
+    v->marcos[0].base = NULL;
+    v->marcos[0].ip = NULL;
+    v->marcos[0].upvalues = NULL;
+    v->marcos[0].n_upvalues = 0;
+    v->marcos[0].n_manejadores = 0;
+    v->marcos[0].n_args = 0;
+    v->centinela_defecto.tipo = 250;
+    v->centinela_defecto.marcado = 0;
+    v->centinela_defecto.siguiente = NULL;
+    v->semilla = (uint64_t)0x9E3779B97F4A7C15ULL;
+    v->umbral_gc = 8u * 1024u * 1024u;
+    v->hilo_dueno = (uintptr_t)&jp_hilo_marca;
+    vm = v;
+    *out_vm = v;
+    return JP_OK;
+}
+
+void jp_vm_destroy(JP_VM *v) {
+    if (!v) return;
+    vm = v;
+    for (uint32_t i = 0; i < v->n_anfitriones; i++) {
+        if (v->anfitriones[i].finalizador) v->anfitriones[i].finalizador(v->anfitriones[i].contexto);
+    }
+    while (v->manejadores_valor) {
+        JP_Value *s = v->manejadores_valor->siguiente;
+        handle_liberar(v, v->manejadores_valor);
+        v->manejadores_valor = s;
+    }
+    for (int i = (int)v->n_bibliotecas_ffi - 1; i >= 0; i--) {
+        void *manejador = v->bibliotecas_ffi[i].manejador;
+#if defined(_WIN32)
+        // LoadLibrary: Release
+#else
+        dlclose(manejador);
+#endif
+    }
+    v->n_bibliotecas_ffi = 0;
+    /* Objetos, programa, stacks y estado. */
+    {
+        Obj *obj = v->objetos;
+        while (obj) {
+            Obj *siguiente = obj->siguiente;
+            switch (obj->tipo) {
+            case O_TEXTO: { Texto *t = (Texto *)obj; free(t->datos); break; }
+            case O_LISTA: { Lista *l = (Lista *)obj; free(l->elementos); break; }
+            case O_DICTO: { Dicto *d = (Dicto *)obj; free(d->entradas); free(d->indice); break; }
+            case O_FUNCION: { Cierre *c = (Cierre *)obj; free(c->upvalues); break; }
+            case O_CLASE: { Clase *c = (Clase *)obj; free(c->nombres_met); free(c->metodos); break; }
+            case O_ANFITRION: { Anfitrion *a = (Anfitrion *)obj; /* nombre es propiedad del registro */ break; }
+            default: break;
+            }
+            free(obj);
+            obj = siguiente;
+        }
+        v->objetos = NULL;
+    }
+    free(v->cadenas);
+    v->cadenas = NULL;
+    v->n_cadenas = 0;
+    for (uint32_t i = 0; i < v->total_funciones; i++) {
+        Funcion *f = &v->funciones[i];
+        free(f->flags_celda);
+        free(f->upvalues);
+        free(f->const_i);
+        free(f->const_d);
+        free(f->const_s);
+        free(f->codigo);
+        free(f->lineas);
+    }
+    free(v->funciones);
+    v->funciones = NULL;
+    v->total_funciones = 0;
+    for (uint32_t i = 0; i < v->n_modulos; i++) {
+        free(v->modulos[i].exp_nombres);
+        free(v->modulos[i].exp_gidx);
+        free(v->modulos[i].fuente);
+    }
+    free(v->modulos);
+    v->modulos = NULL;
+    v->n_modulos = 0;
+    free(v->fuente);
+    v->fuente = NULL;
+    v->largo_fuente = 0;
+
+    v->n_globales = 0;
+    v->n_manejadores = 0;
+    v->n_niveles = 0;
+    v->n_args_programa = 0;
+    v->args_programa = NULL;
+    v->manejadores_valor = NULL;
+    v->error[0] = '\0';
+    v->linea_error = 0;
+    v->error_activo = 0;
+    v->ultimo_status = JP_OK;
+    v->sp = v->pila;
+    v->marco = v->marcos - 1;
+    v->pc_inicio = 0;
+    v->piso_marco = v->marcos - 1;
+    v->ultimo_valor = de_nulo();
+    for (uint32_t i = 0; i < v->n_anfitriones; i++) free(v->anfitriones[i].nombre);
+    free(v->anfitriones);
+    v->anfitriones = NULL;
+    v->n_anfitriones = 0;
+    v->capacidad_anfitriones = 0;
+    for (uint32_t i = 0; i < v->n_callbacks; i++) {
+        if (v->callbacks[i].activo && v->callbacks[i].finalizador) {
+            v->callbacks[i].finalizador(v->callbacks[i].userdata);
+        }
+        free(v->callbacks[i].nombre_jp);
+    }
+    free(v->callbacks);
+    v->callbacks = NULL;
+    v->n_callbacks = 0;
+    v->capacidad_callbacks = 0;
+    v->bytes_reservados = 0;
+    v->umbral_gc = 8u * 1024u * 1024u;
+    vm = NULL;
+    free(v);
+}
+
+static void jp_liberar_objetos(JP_VM *v) {
+    Obj *obj = v->objetos;
+    while (obj) {
+        Obj *siguiente = obj->siguiente;
+        switch (obj->tipo) {
+        case O_TEXTO: { Texto *t = (Texto *)obj; free(t->datos); break; }
+        case O_LISTA: { Lista *l = (Lista *)obj; free(l->elementos); break; }
+        case O_DICTO: { Dicto *d = (Dicto *)obj; free(d->entradas); free(d->indice); break; }
+        case O_FUNCION: { Cierre *c = (Cierre *)obj; free(c->upvalues); break; }
+        case O_CLASE: { Clase *c = (Clase *)obj; free(c->nombres_met); free(c->metodos); break; }
+        case O_ANFITRION: { Anfitrion *a = (Anfitrion *)obj; free(a->nombre); break; }
+        default: break;
+        }
+        free(obj);
+        obj = siguiente;
+    }
+    v->objetos = NULL;
+}
+
+static void jp_liberar_programa(JP_VM *v) {
+    free(v->cadenas);
+    v->cadenas = NULL;
+    v->n_cadenas = 0;
+    for (uint32_t i = 0; i < v->total_funciones; i++) {
+        Funcion *f = &v->funciones[i];
+        free(f->flags_celda);
+        free(f->upvalues);
+        free(f->const_i);
+        free(f->const_d);
+        free(f->const_s);
+        free(f->codigo);
+        free(f->lineas);
+    }
+    free(v->funciones);
+    v->funciones = NULL;
+    v->total_funciones = 0;
+    for (uint32_t i = 0; i < v->n_modulos; i++) {
+        free(v->modulos[i].exp_nombres);
+        free(v->modulos[i].exp_gidx);
+        free(v->modulos[i].fuente);
+    }
+    free(v->modulos);
+    v->modulos = NULL;
+    v->n_modulos = 0;
+    free(v->fuente);
+    v->fuente = NULL;
+    v->largo_fuente = 0;
+}
+
+static void jp_limpiar_vm(JP_VM *v) {
+    jp_liberar_programa(v);
+    jp_liberar_objetos(v);
+    v->n_globales = 0;
+    v->n_manejadores = 0;
+    v->n_niveles = 0;
+    v->n_args_programa = 0;
+    v->args_programa = NULL;
+    v->manejadores_valor = NULL;
+    v->error[0] = 0;
+    v->linea_error = 0;
+    v->error_activo = 0;
+    v->ultimo_status = JP_OK;
+    v->sp = v->pila;
+    v->marco = v->marcos - 1;
+    v->pc_inicio = 0;
+    v->piso_marco = v->marcos - 1;
+    v->ultimo_valor = de_nulo();
+    v->bytes_reservados = 0;
+    v->umbral_gc = 8u * 1024u * 1024u;
+    /* Limpiar tablas de nativas para evitar use-after-free tras reset. */
+    for (uint32_t i = 0; i < v->n_nativas_registradas; i++) {
+        v->nativas_por_nombre[i] = NULL;
+        v->nombres_nativas[i] = NULL;
+    }
+    v->n_nativas_registradas = 0;
+}
+
+JP_Status jp_vm_reset(JP_VM *v, JP_Error *error) {
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_vm_reset: VM inválida");
+    if (v->manejadores_valor) return jp_error_ruta(v, error, JP_ERROR_STATE, "jp_vm_reset: hay valores vivos sobre la VM");
+    if (jp_salto_cantidad >= (int)(sizeof(jp_salto_stack) / sizeof(jp_salto_stack[0]))) return jp_error_ruta(v, error, JP_ERROR_INTERNAL, "jp_vm_reset: recuperación de errores agotada");
+    jmp_buf *salto = &jp_salto_stack[jp_salto_cantidad];
+    int entrado = setjmp(*salto);
+    jp_salto_cantidad += 1;
+    JP_Status est = JP_ERROR_INTERNAL;
+    if (entrado == 0) {
+        jp_limpiar_vm(v);
+        for (int i = 0; i < (int)v->n_bibliotecas_ffi; i++) {
+            void *manejador = v->bibliotecas_ffi[i].manejador;
+#if defined(_WIN32)
+#else
+            dlclose(manejador);
+#endif
+        }
+        v->n_bibliotecas_ffi = 0;
+        est = JP_OK;
+    }
+    jp_salto_cantidad -= 1;
+    if (est != JP_OK) {
+        return jp_error_ruta(v, error, v->ultimo_status, "%s", v->error);
+    }
+    return JP_OK;
+}
+
+JP_Status jp_vm_set_args(JP_VM *v, int32_t argc, const char *const *argv, JP_Error *error) {
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_vm_set_args: VM inválida");
+    if (argc < 0) return jp_error_ruta(v, error, JP_ERROR_ARGUMENT, "jp_vm_set_args: cantidad negativa");
+    char **copias = NULL;
+    if (argc > 0) {
+        copias = (char **)calloc((size_t)argc, sizeof(char *));
+        if (!copias) return jp_error_ruta(v, error, JP_ERROR_MEMORY, "jp_vm_set_args: sin memoria");
+        for (int32_t i = 0; i < argc; i++) {
+            size_t n = strlen(argv[i]);
+            copias[i] = (char *)malloc(n + 1);
+            if (!copias[i]) { for (int32_t j = 0; j < i; j++) free(copias[j]); free(copias); return jp_error_ruta(v, error, JP_ERROR_MEMORY, "jp_vm_set_args: sin memoria"); }
+            memcpy(copias[i], argv[i], n + 1);
         }
     }
-    /* lo que va después del archivo son argumentos del programa */
-    if (indice_ruta && indice_ruta + 1 < argc) {
-        g_args = argv + indice_ruta + 1;
-        g_nargs = argc - indice_ruta - 1;
-    }
-    if (!ruta && !(jp_chunk_embebido != NULL)) {
-        fprintf(stderr, "uso: jpvm [--info] programa.jpb|programa.jp\n");
-        return 64;
-    }
+    free(v->args_programa);
+    v->args_programa = copias;
+    v->n_args_programa = argc;
+    return JP_OK;
+}
 
-    srand((unsigned)time(NULL) ^ 0x5f3759dfu);
-    vm->sp = vm->pila;
-    vm->marco = vm->marcos - 1;
-    vm->ultimo_valor = de_nulo();
-    vm->bytes_reservados = 0;
-    vm->umbral_gc = 8 * 1024 * 1024;
+JP_Status jp_compile(JP_VM *v, const char *source, size_t length, const char *filename,
+                    JP_Buffer *out_buffer, JP_Error *error) {
+    if (!source) return jp_error_ruta(v, error, JP_ERROR_ARGUMENT, "jp_compile: fuente nula");
+    if (length == 0 && source[0]) length = strlen(source);
+    if (!utf8_valido(source, length)) return jp_error_ruta(v, error, JP_ERROR_PARSE, "jp_compile: el código JP debe ser UTF-8 válido");
+    char error_local[512];
+    JpBlob blob = {0};
+    if (!jp_compilar(source, length, filename ? filename : "<api>", &blob, error_local, sizeof(error_local))) {
+        return jp_error_ruta(v, error, JP_ERROR_PARSE, "jp_compile: %s", error_local);
+    }
+    if (!out_buffer) { jp_blob_liberar(&blob); return jp_error_ruta(v, error, JP_ERROR_ARGUMENT, "jp_compile: se esperaba un buffer de salida"); }
+    out_buffer->data = blob.datos;
+    out_buffer->length = blob.largo;
+    return JP_OK;
+}
 
-    uint8_t *blob = NULL;
-    size_t largo = 0;
-    if (ruta && es_fuente_jp(ruta)) {
-        /* .jp: el frontend en C lo compila aquí mismo, sin Python */
-        size_t largo_fuente = 0;
-        char *fuente = leer_fuente(ruta, &largo_fuente);
-        if (!fuente) {
-            fprintf(stderr, "jpvm: no se pudo leer '%s'\n", ruta);
-            return 66;
+void jp_buffer_free(JP_Buffer *buffer) {
+    if (!buffer) return;
+    free(buffer->data);
+    buffer->data = NULL;
+    buffer->length = 0;
+}
+
+static JP_Status jp_ejecutar_blob(JP_VM *v, JpBlob *blob) {
+    vm = v;
+    if (blob->datos) preparar_programa(blob->datos, blob->largo);
+    else { v->error[0] = '\0'; v->error_activo = 1; v->ultimo_status = JP_ERROR_STATE; return JP_ERROR_STATE; }
+    instalar_nativas_estandar(v);
+    /* las funciones anfitrionas registradas sobreviven a la carga de un
+     * programa nuevo: se vuelven a definir en las globales del nuevo programa */
+    for (uint32_t i = 0; i < v->n_anfitriones; i++) {
+        if (!v->anfitriones[i].activo) continue;
+        Anfitrion anfitrion_local;
+        anfitrion_local.nombre = v->anfitriones[i].nombre;
+        anfitrion_local.funcion = v->anfitriones[i].funcion;
+        anfitrion_local.contexto = v->anfitriones[i].contexto;
+        anfitrion_local.finalizador = v->anfitriones[i].finalizador;
+        anfitrion_local.activo = 1;
+        instalar_anfitrion(&anfitrion_local);
+    }
+    v->sp = v->pila;
+    v->marco = v->marcos - 1;
+    v->pc_inicio = 0;
+    v->piso_marco = v->marcos - 1;
+    v->n_manejadores = 0;
+    v->n_niveles = 0;
+    v->ultimo_valor = de_nulo();
+    v->bytes_reservados = 0;
+    v->umbral_gc = 8u * 1024u * 1024u;
+    v->error[0] = '\0';
+    v->linea_error = 0;
+    v->error_activo = 0;
+    ejecutar(&v->funciones[0]);
+    if (v->error_activo) return v->ultimo_status;
+    return JP_OK;
+}
+
+JP_Status jp_run_bytecode(JP_VM *v, const void *bytecode, size_t length, JP_Value **out_value, JP_Error *error) {
+    if (out_value) *out_value = NULL;
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_run_bytecode: VM inválida");
+    if (length < 24) return jp_error_ruta(v, error, JP_ERROR_STATE, "jp_run_bytecode: el bytecode es demasiado corto");
+    if (memcmp(bytecode, "JPB1", 4) != 0) return jp_error_ruta(v, error, JP_ERROR_STATE, "jp_run_bytecode: el archivo no es bytecode de JP (.jpb)");
+    if (v->funciones != NULL) {
+        JP_Status est_prev = jp_vm_reset(v, error);
+        if (est_prev != JP_OK) return est_prev;
+    }
+    if (jp_salto_cantidad >= (int)(sizeof(jp_salto_stack) / sizeof(jp_salto_stack[0]))) return jp_error_ruta(v, error, JP_ERROR_INTERNAL, "jp_run_bytecode: recuperación de errores agotada");
+    jmp_buf *salto = &jp_salto_stack[jp_salto_cantidad];
+    int entrado = setjmp(*salto);
+    jp_salto_cantidad += 1;
+    JP_Status est = JP_ERROR_INTERNAL;
+    if (entrado == 0) {
+        JpBlob blob;
+        blob.datos = (unsigned char *)bytecode;
+        blob.largo = length;
+        est = jp_ejecutar_blob(v, &blob);
+        if (est == JP_OK && out_value) *out_value = handle_nuevo(v, v->ultimo_valor);
+    }
+    jp_salto_cantidad -= 1;
+    if (est != JP_OK) {
+        if (out_value) *out_value = NULL;
+        return jp_error_ruta(v, error, v->ultimo_status, "%s", v->error);
+    }
+    return JP_OK;
+}
+
+JP_Status jp_eval(JP_VM *v, const char *source, size_t length, JP_Value **out_value, JP_Error *error) {
+    if (out_value) *out_value = NULL;
+    if (v) vm = v;
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_eval: VM inválida");
+    if (v->funciones != NULL) {
+        JP_Status est_prev = jp_vm_reset(v, error);
+        if (est_prev != JP_OK) return est_prev;
+    }
+    if (jp_salto_cantidad >= (int)(sizeof(jp_salto_stack) / sizeof(jp_salto_stack[0]))) return jp_error_ruta(v, error, JP_ERROR_INTERNAL, "jp_eval: recuperación de errores agotada");
+    jmp_buf *salto = &jp_salto_stack[jp_salto_cantidad];
+    volatile JpBlob blob = {0};
+    int entrado = setjmp(*salto);
+    jp_salto_cantidad += 1;
+    JP_Status est = JP_ERROR_INTERNAL;
+    if (entrado != 0) {
+        jp_blob_liberar((JpBlob *)&blob);
+        est = v->ultimo_status;
+    }
+    if (entrado == 0) {
+        if (!source) {
+            est = JP_ERROR_ARGUMENT;
+            snprintf(v->error, sizeof(v->error), "jp_eval: fuente nula");
+            v->linea_error = 0;
+            v->error_activo = 1;
+            v->ultimo_status = JP_ERROR_ARGUMENT;
+        } else {
+            if (length == 0) length = strlen(source);
+            if (!utf8_valido(source, length)) {
+                est = JP_ERROR_PARSE;
+                snprintf(v->error, sizeof(v->error), "jp_eval: el código JP debe ser UTF-8 válido");
+                v->linea_error = 0;
+                v->error_activo = 1;
+                v->ultimo_status = JP_ERROR_PARSE;
+            } else {
+                char error_local[512];
+                if (!jp_compilar(source, length, "<api>", (JpBlob *)&blob, error_local, sizeof(error_local))) {
+                    est = JP_ERROR_PARSE;
+                    snprintf(v->error, sizeof(v->error), "jp_eval: %s", error_local);
+                    v->linea_error = 0;
+                    v->error_activo = 1;
+                    v->ultimo_status = JP_ERROR_PARSE;
+                } else {
+                    est = jp_ejecutar_blob(v, (JpBlob *)&blob);
+                    jp_blob_liberar((JpBlob *)&blob);
+                }
+            }
         }
-        JpBlob compilado = {0};
-        char error[512];
-        if (!jp_compilar(fuente, largo_fuente, ruta, &compilado, error, sizeof error)) {
-            fflush(stdout);
-            fprintf(stderr, "jp: %s\n", error);
-            free(fuente);
-            return 65;
-        }
-        free(fuente);
-        blob = compilado.datos;
-        largo = compilado.largo;
-    } else if (!ruta) {
-        /* binario independiente: el bytecode viene embebido en el ejecutable */
-        blob = (uint8_t *)jp_chunk_embebido;
-        largo = (size_t)jp_chunk_largo;
-    } else if (!cargar(ruta, &blob, &largo)) {
-        fprintf(stderr, "jpvm: no se pudo leer '%s'\n", ruta);
-        return 66;
+        if (est == JP_OK && out_value) *out_value = handle_nuevo(v, v->ultimo_valor);
     }
-    preparar_programa(blob, largo);
+    jp_salto_cantidad -= 1;
+    if (est != JP_OK) {
+        if (out_value) *out_value = NULL;
+        return jp_error_ruta(v, error, v->ultimo_status, "%s", v->error);
+    }
+    return JP_OK;
+}
 
-    /* librería estándar (subconjunto del motor nativo) */
+JP_Status jp_load_file(JP_VM *v, const char *path, JP_Value **out_value, JP_Error *error) {
+    if (out_value) *out_value = NULL;
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_load_file: VM inválida");
+    if (!path) return jp_error_ruta(v, error, JP_ERROR_ARGUMENT, "jp_load_file: ruta nula");
+    size_t n = strlen(path);
+    if (n >= 4 && strcmp(path + n - 4, ".jpb") == 0) {
+        FILE *f = fopen(path, "rb");
+        if (!f) return jp_error_ruta(v, error, JP_ERROR_IO, "jp_load_file: no se pudo abrir '%s'", path);
+        if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return jp_error_ruta(v, error, JP_ERROR_IO, "jp_load_file: no se pudo leer '%s'", path); }
+        long tam = ftell(f);
+        if (tam < 0) { fclose(f); return jp_error_ruta(v, error, JP_ERROR_IO, "jp_load_file: no se pudo leer '%s'", path); }
+        rewind(f);
+        unsigned char *datos = (unsigned char *)malloc((size_t)tam ? (size_t)tam : 1);
+        size_t leidos = fread(datos, 1, (size_t)tam, f);
+        fclose(f);
+        if ((long)leidos != tam) { free(datos); return jp_error_ruta(v, error, JP_ERROR_IO, "jp_load_file: no se pudo leer '%s'", path); }
+        JP_Status est = jp_run_bytecode(v, datos, (size_t)tam, out_value, error);
+        free(datos);
+        return est;
+    }
+    if (n >= 3 && strcmp(path + n - 3, ".jp") == 0) {
+        FILE *f = fopen(path, "rb");
+        if (!f) return jp_error_ruta(v, error, JP_ERROR_IO, "jp_load_file: no se pudo abrir '%s'", path);
+        if (fseek(f, 0, SEEK_END) != 0) { fclose(f); return jp_error_ruta(v, error, JP_ERROR_IO, "jp_load_file: no se pudo leer '%s'", path); }
+        long tam = ftell(f);
+        if (tam < 0) { fclose(f); return jp_error_ruta(v, error, JP_ERROR_IO, "jp_load_file: no se pudo leer '%s'", path); }
+        rewind(f);
+        char *datos = (char *)malloc((size_t)tam ? (size_t)tam + 1 : 1);
+        size_t leidos = fread(datos, 1, (size_t)tam, f);
+        fclose(f);
+        datos[leidos] = '\0';
+        JP_Buffer buffer = {0};
+        JP_Status ec = jp_compile(v, datos, (size_t)tam, path, &buffer, error);
+        free(datos);
+        if (ec != JP_OK) return ec;
+        JP_Status est = jp_run_bytecode(v, buffer.data, buffer.length, out_value, error);
+        jp_buffer_free(&buffer);
+        return est;
+    }
+    return jp_error_ruta(v, error, JP_ERROR_IO, "jp_load_file: no se pudo cargar '%s'", path);
+}
+
+JP_Status jp_call(JP_VM *v, const char *name, JP_Value *const *args, uint64_t argc, JP_Value **out_value, JP_Error *error) {
+    if (out_value) *out_value = NULL;
+    if (v) vm = v;
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_call: VM inválida");
+    if (!name) return jp_error_ruta(v, error, JP_ERROR_ARGUMENT, "jp_call: nombre de función nulo");
+    if (v->total_funciones == 0) return jp_error_ruta(v, error, JP_ERROR_STATE, "jp_call: la VM no tiene programa cargado");
+    if (argc > 255u) return jp_error_ruta(v, error, JP_ERROR_ARGUMENT, "jp_call: demasiados argumentos");
+    if (jp_salto_cantidad >= (int)(sizeof(jp_salto_stack) / sizeof(jp_salto_stack[0]))) return jp_error_ruta(v, error, JP_ERROR_INTERNAL, "jp_call: recuperación de errores agotada");
+    jmp_buf *salto = &jp_salto_stack[jp_salto_cantidad];
+    volatile Valor *valores_vol = NULL;
+    int entrado = setjmp(*salto);
+    jp_salto_cantidad += 1;
+    JP_Status est = JP_ERROR_INTERNAL;
+    if (entrado != 0) {
+        free((void *)valores_vol);
+        est = v->ultimo_status;
+    }
+    if (entrado == 0) {
+        Funcion *f = NULL;
+        for (uint32_t i = 0; i < v->total_funciones; i++) {
+            if (!strcmp(v->funciones[i].nombre->datos, name)) { f = &v->funciones[i]; break; }
+        }
+        if (!f) {
+            est = JP_ERROR_RUNTIME;
+            snprintf(v->error, sizeof(v->error), "jp_call: no existe la función '%s'", name);
+            v->linea_error = 0;
+            v->error_activo = 1;
+            v->ultimo_status = JP_ERROR_RUNTIME;
+        } else {
+            valores_vol = (Valor *)malloc(sizeof(Valor) * ((size_t)argc + 1));
+            Valor *valores = (Valor *)valores_vol;
+            int hubo_error = 0;
+            for (uint64_t i = 0; i < argc; i++) {
+                if (args[i]->vm != v) { hubo_error = 1; break; }
+                valores[i] = args[i]->valor;
+            }
+            Valor resultado = de_nulo();
+            if (hubo_error) {
+                est = JP_ERROR_STATE;
+                snprintf(v->error, sizeof(v->error), "jp_call: el argumento %llu pertenece a otra VM", (unsigned long long)argc);
+            } else {
+                Cierre *cierre = (Cierre *)nuevo_objeto(sizeof(Cierre), O_FUNCION);
+                cierre->funcion = f;
+                cierre->n_upvalues = 0;
+                cierre->upvalues = (Obj **)memoria(sizeof(Obj *));
+                resultado = llamar_valor(de_objeto((Obj *)cierre), (int)argc, valores);
+                if (v->error_activo) est = v->ultimo_status;
+                else est = JP_OK;
+                free(valores);
+                valores_vol = NULL;
+            }
+            if (est == JP_OK) *out_value = handle_nuevo(v, resultado);
+        }
+    }
+    jp_salto_cantidad -= 1;
+    if (est != JP_OK) { if (out_value) *out_value = NULL; return jp_error_ruta(v, error, v->ultimo_status, "%s", v->error); }
+    return JP_OK;
+}
+
+JP_Status jp_global_get(JP_VM *v, const char *name, JP_Value **out_value, JP_Error *error) {
+    if (out_value) *out_value = NULL;
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_global_get: VM inválida");
+    if (!name) return jp_error_ruta(v, error, JP_ERROR_ARGUMENT, "jp_global_get: nombre nulo");
+    if (v->total_funciones == 0) return jp_error_ruta(v, error, JP_ERROR_STATE, "jp_global_get: la VM no tiene programa cargado");
+    for (uint32_t i = 0; i < v->n_globales; i++) {
+        Global *g = &v->globales[i];
+        if (g->definido && g->nombre && !strcmp(g->nombre->datos, name)) {
+            if (out_value) *out_value = handle_nuevo(v, g->valor);
+            return JP_OK;
+        }
+    }
+    return jp_error_ruta(v, error, JP_ERROR_RUNTIME, "jp_global_get: la global '%s' no existe", name);
+}
+
+JP_Status jp_global_set(JP_VM *v, const char *name, const JP_Value *value, JP_Error *error) {
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_global_set: VM inválida");
+    if (!name) return jp_error_ruta(v, error, JP_ERROR_ARGUMENT, "jp_global_set: nombre nulo");
+    if (!value || value->vm != v) return jp_error_ruta(v, error, JP_ERROR_STATE, "jp_global_set: el valor no pertenece a la VM");
+    if (v->total_funciones == 0) return jp_error_ruta(v, error, JP_ERROR_STATE, "jp_global_set: la VM no tiene programa cargado");
+    for (uint32_t i = 0; i < v->n_globales; i++) {
+        Global *g = &v->globales[i];
+        if (g->definido && g->nombre && !strcmp(g->nombre->datos, name)) {
+            g->valor = value->valor;
+            return JP_OK;
+        }
+    }
+    if (v->n_globales < GLOBALES_MAX) {
+        Global *g = &v->globales[v->n_globales++];
+        g->nombre = nuevo_texto(name);
+        g->valor = value->valor;
+        g->definido = 1;
+    }
+    return JP_OK;
+}
+
+int jp_function_exists(JP_VM *v, const char *name) {
+    if (!v || !name) return 0;
+    if (v->total_funciones == 0) return 0;
+    for (uint32_t i = 0; i < v->total_funciones; i++) {
+        if (!strcmp(v->funciones[i].nombre->datos, name)) return 1;
+    }
+    return 0;
+}
+
+int jp_global_exists(JP_VM *v, const char *name) {
+    if (!v || !name) return 0;
+    if (v->n_funciones == 0) return 0;
+    for (uint32_t i = 0; i < v->n_globales; i++) {
+        Global *g = &v->globales[i];
+        if (g->definido && g->nombre && !strcmp(g->nombre->datos, name)) return 1;
+    }
+    return 0;
+}
+
+JP_Status jp_value_new_null(JP_VM *v, JP_Value **out_value) {
+    if (!v || !out_value) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_new_null: datos inválidos");
+    *out_value = handle_nuevo(v, de_nulo());
+    return JP_OK;
+}
+
+JP_Status jp_value_new_bool(JP_VM *v, int32_t value, JP_Value **out_value) {
+    if (!v || !out_value) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_new_bool: datos inválidos");
+    *out_value = handle_nuevo(v, de_bool(value != 0));
+    return JP_OK;
+}
+
+JP_Status jp_value_new_int(JP_VM *v, int64_t value, JP_Value **out_value) {
+    if (!v || !out_value) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_new_int: datos inválidos");
+    *out_value = handle_nuevo(v, de_entero(value));
+    return JP_OK;
+}
+
+JP_Status jp_value_new_double(JP_VM *v, double value, JP_Value **out_value) {
+    if (!v || !out_value) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_new_double: datos inválidos");
+    *out_value = handle_nuevo(v, de_decimal(value));
+    return JP_OK;
+}
+
+JP_Status jp_value_new_text(JP_VM *v, const char *utf8, size_t length, JP_Value **out_value) {
+    if (!v || !out_value || !utf8) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_new_text: datos inválidos");
+    if (!utf8_valido(utf8, length)) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_new_text: el texto debe ser UTF-8 válido");
+    *out_value = handle_nuevo(v, de_texto(nuevo_texto_largo(utf8, (uint32_t)length)));
+    return JP_OK;
+}
+
+JP_Status jp_value_new_list(JP_VM *v, uint64_t capacity, JP_Value **out_value) {
+    if (!v || !out_value) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_new_list: datos inválidos");
+    *out_value = handle_nuevo(v, de_lista(nueva_lista((uint32_t)(capacity ? capacity : 0))));
+    return JP_OK;
+}
+
+JP_Status jp_value_new_dict(JP_VM *v, JP_Value **out_value) {
+    if (!v || !out_value) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_new_dict: datos inválidos");
+    *out_value = handle_nuevo(v, de_objeto((Obj *)nuevo_dicto()));
+    return JP_OK;
+}
+
+JP_ValueType jp_value_type(JP_VM *v, const JP_Value *value) {
+    if (!v || !value || value->vm != v) return JP_VALUE_OTHER;
+    switch (value->valor.etiqueta) {
+    case T_NULO: return JP_VALUE_NULL;
+    case T_BOOL: return JP_VALUE_BOOL;
+    case T_INT: return JP_VALUE_INT;
+    case T_DBL: return JP_VALUE_DOUBLE;
+    case T_OBJ:
+        switch (value->valor.v.obj->tipo) {
+        case O_TEXTO: return JP_VALUE_TEXT;
+        case O_LISTA: return JP_VALUE_LIST;
+        case O_DICTO: return JP_VALUE_DICT;
+        case O_FUNCION: return JP_VALUE_FUNCTION;
+        case O_PUNTERO: return JP_VALUE_POINTER;
+        default: return JP_VALUE_OTHER;
+        }
+    default: return JP_VALUE_OTHER;
+    }
+}
+
+JP_Status jp_value_as_bool(JP_VM *v, const JP_Value *value, int32_t *out) {
+    if (!v || !value || !out) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_as_bool: datos inválidos");
+    if (value->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_as_bool: el valor pertenece a otra VM");
+    if (value->valor.etiqueta != T_BOOL) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_as_bool: se esperaba un booleano");
+    *out = value->valor.v.entero != 0;
+    return JP_OK;
+}
+
+JP_Status jp_value_as_int(JP_VM *v, const JP_Value *value, int64_t *out) {
+    if (!v || !value || !out) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_as_int: datos inválidos");
+    if (value->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_as_int: el valor pertenece a otra VM");
+    if (value->valor.etiqueta != T_INT) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_as_int: se esperaba un entero de 64 bits");
+    *out = value->valor.v.entero;
+    return JP_OK;
+}
+
+JP_Status jp_value_as_double(JP_VM *v, const JP_Value *value, double *out) {
+    if (!v || !value || !out) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_as_double: datos inválidos");
+    if (value->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_as_double: el valor pertenece a otra VM");
+    if (value->valor.etiqueta != T_INT && value->valor.etiqueta != T_DBL) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_as_double: se esperaba un número");
+    *out = value->valor.etiqueta == T_INT ? (double)value->valor.v.entero : value->valor.v.decimal;
+    return JP_OK;
+}
+
+JP_Status jp_value_as_text(JP_VM *v, const JP_Value *value, const char **utf8, size_t *length) {
+    if (!v || !value || !utf8 || !length) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_as_text: datos inválidos");
+    if (value->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_as_text: el valor pertenece a otra VM");
+    if (value->valor.etiqueta != T_OBJ || value->valor.v.obj->tipo != O_TEXTO) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_as_text: se esperaba texto");
+    *utf8 = ((Texto *)value->valor.v.obj)->datos;
+    *length = ((Texto *)value->valor.v.obj)->largo;
+    return JP_OK;
+}
+
+JP_Status jp_value_list_length(JP_VM *v, const JP_Value *value, uint64_t *out) {
+    if (!v || !value || !out) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_list_length: datos inválidos");
+    if (value->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_list_length: el valor pertenece a otra VM");
+    if (value->valor.etiqueta != T_OBJ || value->valor.v.obj->tipo != O_LISTA) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_list_length: se esperaba lista");
+    *out = ((Lista *)value->valor.v.obj)->largo;
+    return JP_OK;
+}
+
+JP_Status jp_value_list_get(JP_VM *v, const JP_Value *value, uint64_t index, JP_Value **out_value) {
+    if (!v || !value || !out_value) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_list_get: datos inválidos");
+    if (value->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_list_get: el valor pertenece a otra VM");
+    if (value->valor.etiqueta != T_OBJ || value->valor.v.obj->tipo != O_LISTA) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_list_get: se esperaba lista");
+    Lista *l = (Lista *)value->valor.v.obj;
+    if (index >= l->largo) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_list_get: índice fuera de rango");
+    if (out_value) *out_value = handle_nuevo(v, l->elementos[index]);
+    return JP_OK;
+}
+
+JP_Status jp_value_list_set(JP_VM *v, JP_Value *value, uint64_t index, const JP_Value *nuevo) {
+    if (!v || !value || !nuevo) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_list_set: datos inválidos");
+    if (value->vm != v || nuevo->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_list_set: la lista o el valor pertenecen a otra VM");
+    if (value->valor.etiqueta != T_OBJ || value->valor.v.obj->tipo != O_LISTA) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_list_set: se esperaba lista");
+    Lista *l = (Lista *)value->valor.v.obj;
+    if (index >= l->largo) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_list_set: índice fuera de rango");
+    l->elementos[index] = nuevo->valor;
+    return JP_OK;
+}
+
+JP_Status jp_value_list_push(JP_VM *v, JP_Value *value, const JP_Value *nuevo) {
+    if (!v || !value || !nuevo) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_list_push: datos inválidos");
+    if (value->vm != v || nuevo->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_list_push: la lista o el valor pertenecen a otra VM");
+    if (value->valor.etiqueta != T_OBJ || value->valor.v.obj->tipo != O_LISTA) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_list_push: se esperaba lista");
+    Lista *l = (Lista *)value->valor.v.obj;
+    if (l->largo >= l->capacidad) lista_asegurar(l, l->largo + 1);
+    lista_agregar(l, nuevo->valor);
+    return JP_OK;
+}
+
+JP_Status jp_value_dict_length(JP_VM *v, const JP_Value *value, uint64_t *out) {
+    if (!v || !value || !out) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_dict_length: datos inválidos");
+    if (value->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_dict_length: el valor pertenece a otra VM");
+    if (value->valor.etiqueta != T_OBJ || value->valor.v.obj->tipo != O_DICTO) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_dict_length: se esperaba diccionario");
+    *out = ((Dicto *)value->valor.v.obj)->largo;
+    return JP_OK;
+}
+
+JP_Status jp_value_dict_get(JP_VM *v, const JP_Value *value, const char *key, JP_Value **out_value) {
+    if (!v || !value || !key || !out_value) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_dict_get: datos inválidos");
+    if (value->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_dict_get: el valor pertenece a otra VM");
+    if (value->valor.etiqueta != T_OBJ || value->valor.v.obj->tipo != O_DICTO) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_dict_get: se esperaba diccionario");
+    Dicto *d = (Dicto *)value->valor.v.obj;
+    Texto *clave = nuevo_texto(key);
+    uint32_t ranura = dicto_ranura(d, clave);
+    if (d->indice[ranura] == 0) return jp_error_ruta(v, NULL, JP_ERROR_RUNTIME, "jp_value_dict_get: la clave '%s' no existe", key);
+    uint32_t entry_idx = d->indice[ranura] - 1;
+    if (out_value) *out_value = handle_nuevo(v, d->entradas[entry_idx].valor);
+    return JP_OK;
+}
+
+JP_Status jp_value_dict_set(JP_VM *v, JP_Value *value, const char *key, const JP_Value *nuevo) {
+    if (!v || !value || !key || !nuevo) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_dict_set: datos inválidos");
+    if (value->vm != v || nuevo->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_dict_set: la lista o el valor pertenecen a otra VM");
+    if (value->valor.etiqueta != T_OBJ || value->valor.v.obj->tipo != O_DICTO) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_dict_set: se esperaba diccionario");
+    Dicto *d = (Dicto *)value->valor.v.obj;
+    Texto *clave = nuevo_texto(key);
+    dicto_poner(d, clave, nuevo->valor);
+    return JP_OK;
+}
+
+JP_Status jp_value_dict_keys(JP_VM *v, const JP_Value *value, JP_Value **out_list) {
+    if (!v || !value || !out_list) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_dict_keys: datos inválidos");
+    if (value->vm != v) return jp_error_ruta(v, NULL, JP_ERROR_STATE, "jp_value_dict_keys: el valor pertenece a otra VM");
+    if (value->valor.etiqueta != T_OBJ || value->valor.v.obj->tipo != O_DICTO) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_dict_keys: se esperaba diccionario");
+    Dicto *d = (Dicto *)value->valor.v.obj;
+    Lista *l = nueva_lista(d->largo);
+    for (uint32_t i = 0; i < d->largo; i++) lista_agregar(l, de_texto(d->entradas[i].clave));
+    *out_list = handle_nuevo(v, de_lista(l));
+    return JP_OK;
+}
+
+void jp_value_release(JP_VM *v, JP_Value *value) {
+    if (!v || !value) return;
+    if (value->vm != v) return;
+    handle_liberar(v, value);
+}
+
+JP_Status jp_register_host_function(JP_VM *v, const char *name, JP_HostFunction function, void *contexto, void (*finalizador)(void *), JP_Error *error) {
+    if (v) vm = v;
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_register_host_function: VM inválida");
+    if (!name || !function) return jp_error_ruta(v, error, JP_ERROR_ARGUMENT, "jp_register_host_function: datos inválidos");
+    for (uint32_t i = 0; i < v->n_anfitriones; i++) {
+        if (!strcmp(v->anfitriones[i].nombre, name)) {
+            v->anfitriones[i].funcion = function;
+            v->anfitriones[i].contexto = contexto;
+            v->anfitriones[i].finalizador = finalizador;
+            for (uint32_t g = 0; g < v->n_globales; g++) {
+                Global *gr = &v->globales[g];
+                if (gr->definido && gr->nombre && !strcmp(gr->nombre->datos, name)) {
+                    Obj *objeto = gr->valor.v.obj;
+                    if (objeto && objeto->tipo == O_ANFITRION) ((Anfitrion *)objeto)->activo = 1;
+                    gr->valor = de_objeto(objeto);
+                }
+            }
+            return JP_OK;
+        }
+    }
+    if (v->n_anfitriones >= v->capacidad_anfitriones) {
+        uint32_t nueva = v->capacidad_anfitriones ? v->capacidad_anfitriones * 2 : 8;
+        RegistroAnfitrion *datos = (RegistroAnfitrion *)realloc(v->anfitriones, sizeof(RegistroAnfitrion) * nueva);
+        if (!datos) return jp_error_ruta(v, error, JP_ERROR_MEMORY, "jp_register_host_function: sin memoria");
+        v->anfitriones = datos;
+        v->capacidad_anfitriones = nueva;
+    }
+    RegistroAnfitrion *r = &v->anfitriones[v->n_anfitriones++];
+    r->nombre = (char *)malloc(strlen(name) + 1);
+    if (!r->nombre) return jp_error_ruta(v, error, JP_ERROR_MEMORY, "jp_register_host_function: sin memoria");
+    strcpy(r->nombre, name);
+    r->funcion = function;
+    r->contexto = contexto;
+    r->finalizador = finalizador;
+    Anfitrion temporal;
+    temporal.nombre = r->nombre;
+    temporal.funcion = function;
+    temporal.contexto = contexto;
+    temporal.finalizador = finalizador;
+    temporal.activo = 1;
+    instalar_anfitrion(&temporal);
+    return JP_OK;
+}
+
+JP_Status jp_unregister_host_function(JP_VM *v, const char *name, JP_Error *error) {
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_unregister_host_function: VM inválida");
+    if (!name) return jp_error_ruta(v, error, JP_ERROR_ARGUMENT, "jp_unregister_host_function: nombre nulo");
+    for (uint32_t i = 0; i < v->n_anfitriones; i++) {
+        if (!strcmp(v->anfitriones[i].nombre, name)) {
+            v->anfitriones[i].activo = 0;
+            for (uint32_t g = 0; g < v->n_globales; g++) {
+                Global *gr = &v->globales[g];
+                if (gr->definido && gr->nombre && !strcmp(gr->nombre->datos, name)) {
+                    gr->valor = de_nulo();
+                    gr->definido = 0;
+                }
+            }
+            return JP_OK;
+        }
+    }
+    return jp_error_ruta(v, error, JP_ERROR_RUNTIME, "jp_unregister_host_function: la función '%s' no está registrada", name);
+}
+
+void jp_error_set(JP_VM *v, JP_Status status, const char *message) {
+    if (!v) return;
+    vm = v;
+    if (message) snprintf(v->error, sizeof(v->error), "%s", message);
+    v->linea_error = 0;
+    v->error_activo = 1;
+    v->ultimo_status = status;
+}
+
+/* ============================================================
+ * C → JP Callbacks
+ * ============================================================ */
+
+static void callback_finalizar_registro(RegistroCallback *r) {
+    if (r->finalizador) r->finalizador(r->userdata);
+    free(r->nombre_jp);
+    r->nombre_jp = NULL;
+    r->callback = NULL;
+    r->userdata = NULL;
+    r->finalizador = NULL;
+    r->activo = 0;
+}
+
+JP_Status jp_callback_create(JP_VM *v, const char *function_name,
+                             JP_CallbackFunction callback,
+                             void *userdata,
+                             void (*finalizer)(void *),
+                             JP_Callback **out_callback,
+                             JP_Error *error) {
+    if (v) vm = v;
+    if (!v) return jp_error_ruta(NULL, error, JP_ERROR_ARGUMENT, "jp_callback_create: VM inválida");
+    if (!function_name || !callback || !out_callback) {
+        return jp_error_ruta(v, error, JP_ERROR_ARGUMENT, "jp_callback_create: argumentos inválidos");
+    }
+    *out_callback = NULL;
+
+    /* Verificar que la función JP existe */
+    if (!jp_function_exists(v, function_name)) {
+        return jp_error_ruta(v, error, JP_ERROR_RUNTIME,
+                             "jp_callback_create: la función JP '%s' no existe", function_name);
+    }
+
+    if (v->n_callbacks >= v->capacidad_callbacks) {
+        uint32_t nueva = v->capacidad_callbacks ? v->capacidad_callbacks * 2 : 8;
+        RegistroCallback *datos = (RegistroCallback *)realloc(v->callbacks, sizeof(RegistroCallback) * nueva);
+        if (!datos) return jp_error_ruta(v, error, JP_ERROR_MEMORY, "jp_callback_create: sin memoria");
+        v->callbacks = datos;
+        v->capacidad_callbacks = nueva;
+    }
+
+    RegistroCallback *r = &v->callbacks[v->n_callbacks++];
+    r->nombre_jp = (char *)malloc(strlen(function_name) + 1);
+    if (!r->nombre_jp) return jp_error_ruta(v, error, JP_ERROR_MEMORY, "jp_callback_create: sin memoria");
+    strcpy(r->nombre_jp, function_name);
+    r->callback = callback;
+    r->userdata = userdata;
+    r->finalizador = finalizer;
+    r->activo = 1;
+
+    /* Crear objeto CallbackJP para que el GC lo rastree */
+    CallbackJP *cb = (CallbackJP *)nuevo_objeto(sizeof(CallbackJP), O_ANFITRION);
+    cb->nombre_jp = r->nombre_jp;
+    cb->callback = callback;
+    cb->userdata = userdata;
+    cb->finalizador = finalizer;
+    cb->vm = v;
+    cb->activo = 1;
+
+    *out_callback = (JP_Callback *)cb;
+    return JP_OK;
+}
+
+JP_Status jp_callback_invoke(JP_Callback *callback, int32_t argc,
+                             JP_Value *const *argv,
+                             JP_Value **result,
+                             JP_Error *error) {
+    CallbackJP *cb = (CallbackJP *)callback;
+    if (!cb || !cb->activo) {
+        return jp_error_ruta(NULL, error, JP_ERROR_STATE, "jp_callback_invoke: callback inválido o destruido");
+    }
+    if (!cb->vm) {
+        return jp_error_ruta(NULL, error, JP_ERROR_STATE, "jp_callback_invoke: VM no asociada");
+    }
+    if (cb->vm != argv[0]->vm) {
+        return jp_error_ruta(cb->vm, error, JP_ERROR_STATE, "jp_callback_invoke: callback pertenece a otra VM");
+    }
+    if (!cb->callback) {
+        return jp_error_ruta(cb->vm, error, JP_ERROR_INTERNAL, "jp_callback_invoke: callback sin función");
+    }
+
+    /* Llamar al wrapper C que a su vez llama a la función JP */
+    return cb->callback(cb->vm, argc, argv, result, cb->userdata);
+}
+
+void jp_callback_destroy(JP_Callback *callback) {
+    if (!callback) return;
+    CallbackJP *cb = (CallbackJP *)callback;
+    if (!cb->activo) return;
+
+    JP_VM *v = cb->vm;
+    if (v) {
+        /* Buscar y marcar inactivo en el registro */
+        for (uint32_t i = 0; i < v->n_callbacks; i++) {
+            if (v->callbacks[i].activo && !strcmp(v->callbacks[i].nombre_jp, cb->nombre_jp)) {
+                callback_finalizar_registro(&v->callbacks[i]);
+                break;
+            }
+        }
+    }
+
+    /* El finalizador ya se llamó en callback_finalizar_registro */
+    cb->activo = 0;
+    cb->vm = NULL;
+    /* El objeto será liberado por el GC */
+}
+
+/* ============================================================
+ * FFI avanzado (requiere libffi en tiempo de compilación)
+ * ============================================================ */
+
+JP_Status jp_ffi_register_callback(JP_VM *v, const char *name,
+                                   const JP_FFIArg *arg_types, int32_t argc,
+                                   JP_FFIType return_type,
+                                   JP_FFICallback callback,
+                                   void *userdata,
+                                   void (*finalizer)(void *),
+                                   JP_Error *error) {
+    (void)v; (void)name; (void)arg_types; (void)argc; (void)return_type;
+    (void)callback; (void)userdata; (void)finalizer;
+    return jp_error_ruta(v, error, JP_ERROR_UNSUPPORTED,
+                         "jp_ffi_register_callback: requiere libffi (compilar con -DHAVE_LIBFFI)");
+}
+
+JP_Status jp_ffi_unregister_callback(JP_VM *v, const char *name, JP_Error *error) {
+    (void)v; (void)name;
+    return jp_error_ruta(v, error, JP_ERROR_UNSUPPORTED,
+                         "jp_ffi_unregister_callback: requiere libffi (compilar con -DHAVE_LIBFFI)");
+}
+
+JP_Status jp_ffi_call(JP_VM *v, const char *library, const char *symbol,
+                      const JP_FFIArg *args, int32_t argc,
+                      JP_FFIType return_type,
+                      JP_FFIArg *result,
+                      JP_Error *error) {
+    (void)v; (void)library; (void)symbol; (void)args; (void)argc;
+    (void)return_type; (void)result;
+    return jp_error_ruta(v, error, JP_ERROR_UNSUPPORTED,
+                         "jp_ffi_call: requiere libffi (compilar con -DHAVE_LIBFFI)");
+}
+
+static void instalar_nativas_estandar(JP_VM *v) {
+    (void)v;
     instalar_nativa("muestra", -1, nativa_imprime);
     instalar_nativa("imprime", -1, nativa_imprime);
     instalar_nativa("longitud", 1, nativa_longitud);
@@ -5692,20 +6987,115 @@ int main(int argc, char **argv) {
     instalar_nativa("encontrar_patrones", 2, nativa_encontrar_patrones);
     instalar_nativa("reemplazar_patron", 3, nativa_reemplazar_patron);
     instalar_nativa("separar_patron", 2, nativa_separar_patron);
+}
 
-    if (modo_info) {
-        mostrar_info(vm->funciones);
-        return 0;
+/* El ejecutable de línea de comandos se compila con -DJP_RUNTIME_LIB para
+ * que `libjp` no arranque su propia máquina: la API pública es solo bibliotecas. */
+#ifndef JP_RUNTIME_LIB
+int main(int argc, char **argv) {
+    const char *ruta = NULL;
+    int modo_info = 0;
+    int indice_ruta = 0;
+    for (int i = 1; i < argc; i++) {
+        if (strcmp(argv[i], "--info") == 0) modo_info = 1;
+        else if (strcmp(argv[i], "--version") == 0) {
+            printf("jpvm 0.1 (motor nativo de JP)\n");
+            return 0;
+        } else if (!ruta) {
+            ruta = argv[i];
+            indice_ruta = i;
+        }
+    }
+    JP_VM *instancia = (JP_VM *)calloc(1, sizeof(JP_VM));
+    if (!instancia) return 70;
+    JP_Status estado = jp_vm_create(&instancia, NULL);
+    if (estado != JP_OK) { jp_vm_destroy(instancia); return 70; }
+    int argc_programa = 0;
+    if (indice_ruta > 0 && indice_ruta + 1 < argc) argc_programa = argc - indice_ruta - 1;
+    if (argc_programa > 0) jp_vm_set_args(instancia, argc_programa, (const char *const *)(argv + indice_ruta + 1), NULL);
+
+    if (!ruta && !(jp_chunk_embebido != NULL)) {
+        jp_vm_destroy(instancia);
+        fprintf(stderr, "uso: jpvm [--info] programa.jpb|programa.jp\n");
+        return 64;
     }
 
-    if (setjmp(vm->salto_error)) {
+    jmp_buf salto_cli;
+    instancia->salto_armado = 1;
+    memcpy(&instancia->salto_error, &salto_cli, sizeof(jmp_buf));
+    if (setjmp(instancia->salto_error) != 0) {
+        instancia->salto_armado = 0;
         fflush(stdout);
-        fprintf(stderr, "Error de ejecución: %s\n", vm->error);
-        if (vm->linea_error) imprimir_linea_fuente(vm->linea_error);
+        fprintf(stderr, "Error de ejecución: %s\n", instancia->error);
+        if (instancia->linea_error) imprimir_linea_fuente(instancia->linea_error);
+        jp_vm_destroy(instancia);
         return 65;
     }
 
-    ejecutar(&vm->funciones[0]);
+    uint8_t *blob = NULL;
+    size_t largo = 0;
+    if (ruta && es_fuente_jp(ruta)) {
+        /* .jp: el frontend en C lo compila aquí mismo, sin Python */
+        size_t largo_fuente = 0;
+        char *fuente = leer_fuente(ruta, &largo_fuente);
+        if (!fuente) {
+            instancia->salto_armado = 0;
+            jp_vm_destroy(instancia);
+            fprintf(stderr, "jpvm: no se pudo leer '%s'\n", ruta);
+            return 66;
+        }
+        JpBlob compilado = {0};
+        char error[512];
+        if (!jp_compilar(fuente, largo_fuente, ruta, &compilado, error, sizeof error)) {
+            instancia->salto_armado = 0;
+            jp_vm_destroy(instancia);
+            fflush(stdout);
+            fprintf(stderr, "jp: %s\n", error);
+            free(fuente);
+            return 65;
+        }
+        free(fuente);
+        blob = compilado.datos;
+        largo = compilado.largo;
+    } else if (!ruta) {
+        /* binario independiente: el bytecode viene embebido en el ejecutable */
+        blob = (uint8_t *)jp_chunk_embebido;
+        largo = (size_t)jp_chunk_largo;
+    } else if (!cargar(ruta, &blob, &largo)) {
+        instancia->salto_armado = 0;
+        jp_vm_destroy(instancia);
+        fprintf(stderr, "jpvm: no se pudo leer '%s'\n", ruta);
+        return 66;
+    }
+    JP_Status est = preparar_programa(blob, largo);
+    if (est != JP_OK) {
+        instancia->salto_armado = 0;
+        jp_vm_destroy(instancia);
+        fflush(stdout);
+        fprintf(stderr, "jpvm: %s\n", instancia->error);
+        return 65;
+    }
+    instalar_nativas_estandar(instancia);
+
+    if (modo_info) {
+        mostrar_info(instancia->funciones);
+        instancia->salto_armado = 0;
+        jp_vm_destroy(instancia);
+        return 0;
+    }
+
+    est = jp_ejecutar_blob(instancia, &(JpBlob){ .datos = blob, .largo = largo });
+    instancia->salto_armado = 0;
+    if (est != JP_OK) {
+        jp_vm_destroy(instancia);
+        fflush(stdout);
+        fprintf(stderr, "Error de ejecución: %s\n", instancia->error);
+        if (instancia->linea_error) imprimir_linea_fuente(instancia->linea_error);
+        return 65;
+    }
+    jp_vm_destroy(instancia);
+    free(blob);
     fflush(stdout);
     return 0;
 }
+#endif /* JP_RUNTIME_LIB */

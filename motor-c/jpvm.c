@@ -61,6 +61,7 @@
 #include <netinet/in.h>
 #include <unistd.h>
 #include <arpa/inet.h>
+#include <netdb.h>
 #include <string.h>
 #include <sys/stat.h>
 #include <time.h>
@@ -381,7 +382,7 @@ struct JP_VM {
     Valor *sp;
     Marco marcos[MARCOS_MAX];
     Marco *marco;
-    Global globales[GLOBALES_MAX];
+    Global *globales;       /* compartible entre VMs (hilos, servidor) */
     uint32_t n_globales;
     jmp_buf salto_error;
     Nivel niveles[256];     /* un nivel por cada bucle en curso (programa y nativas) */
@@ -451,6 +452,17 @@ struct JP_VM {
 
 /* Mutex global (GIL) para proteger el estado de la VM entre hilos. */
 static pthread_mutex_t vm_mutex = PTHREAD_MUTEX_INITIALIZER;
+
+/* Cerrojo de ejecución (el "GIL" de JP): sólo un hilo ejecuta bytecode a la
+ * vez. Se toma por lotes: el bucle lo cede cada PASOS_LOTE instrucciones y
+ * las nativas que bloquean (canales, esperar, joins, HTTP) lo sueltan
+ * mientras aguardan, para que las tareas cooperen de verdad. */
+static pthread_mutex_t run_mutex = PTHREAD_MUTEX_INITIALIZER;
+static __thread int posee_run = 0;
+#define PASOS_LOTE 1000
+static void run_tomar(void) { if (!posee_run) { pthread_mutex_lock(&run_mutex); posee_run = 1; } }
+static void run_soltar(void) { if (posee_run) { pthread_mutex_unlock(&run_mutex); posee_run = 0; } }
+static void run_ceder(void) { if (posee_run) { pthread_mutex_unlock(&run_mutex); pthread_mutex_lock(&run_mutex); } }
 
 /* La VM "actual" es sólo un puntero de enrutado por hilo. Todo el estado
  * mutable vive en la instancia; las funciones internas lo usan para no
@@ -2486,14 +2498,22 @@ static Valor nativa_eliminar(VM *v, int argc, Valor *args) {
     return de_bool(0);
 }
 
+static Valor nativa_esperar_tarea(VM *v, int argc, Valor *args); /* adelante: definida con las tareas */
+
 static Valor nativa_esperar(VM *v, int argc, Valor *args) {
     (void)v;
+    /* esperar(tarea) espera a que la tarea termine y devuelve su resultado;
+     * esperar(segundos) pausa el programa. El mismo nombre, dos sentidos. */
+    if (argc > 0 && args[0].etiqueta == T_OBJ && args[0].v.obj->tipo == O_TAREA)
+        return nativa_esperar_tarea(v, argc, args);
     double segundos = argc ? exigir_numero(args[0], "esperar") : 0;
     if (segundos > 0) {
         struct timespec peticion;
         peticion.tv_sec = (time_t)segundos;
         peticion.tv_nsec = (long)((segundos - (double)peticion.tv_sec) * 1e9);
+        run_soltar();
         nanosleep(&peticion, NULL);
+        run_tomar();
     }
     return de_nulo();
 }
@@ -3719,6 +3739,7 @@ static void imprimir_linea_fuente(uint32_t numero) {
  * deja en la pila del VM, que es raíz del recolector. */
 
 static void bucle(uint32_t pc_inicio);   /* adelante: lo reentran las nativas */
+static void bucle_interno(uint32_t pc_inicio);
 static Valor llamar_valor(Valor callee, int argc, Valor *args);
 static int valor_menor(Valor a, Valor b);
 
@@ -4070,7 +4091,7 @@ static Valor nativa_ordenar(VM *v, int argc, Valor *args) {
 
 /* -------------------------------------------------------- despachador */
 
-static void bucle(uint32_t pc_inicio) {
+static void bucle_interno(uint32_t pc_inicio) {   /* el bucle real; el envoltorio está abajo */
     static const void *etiquetas[] = {
         &&L_NOP, &&L_CONST_I, &&L_CONST_D, &&L_CONST_S, &&L_NULO, &&L_VERDADERO,
         &&L_FALSO, &&L_GET_LOCAL, &&L_SET_LOCAL, &&L_GET_CELDA, &&L_SET_CELDA,
@@ -4101,8 +4122,12 @@ static void bucle(uint32_t pc_inicio) {
     Marco *marco = vm->marco;
     register uint32_t *ip = marco->funcion->codigo + pc_inicio;
     register Valor *base = marco->base;
+    uint64_t pasos = 0;
 
-    #define SIGUIENTE() goto *etiquetas[(uint32_t)*ip++]
+    #define SIGUIENTE() do { \
+        if (++pasos >= PASOS_LOTE) { pasos = 0; run_ceder(); } \
+        goto *etiquetas[(uint32_t)*ip++]; \
+    } while (0)
     #define ACTUALIZAR_IP() (vm->marco->ip = ip)
     #define RECARGAR() (marco = vm->marco, ip = marco->ip, base = marco->base)
 
@@ -4987,6 +5012,13 @@ L_FIN:
     return;
 }
 
+/* El bucle real con el cerrojo de ejecución por lotes. */
+static void bucle(uint32_t pc_inicio) {
+    run_tomar();
+    bucle_interno(pc_inicio);
+    run_soltar();
+}
+
 /* El 'intenta' vive aquí fuera del bucle: si algo falla en cualquier punto,
  * longjmp vuelve a este setjmp, se restaura el marco y se reentra al bucle
  * justo en el 'atrapa'. Así el bucle caliente no paga ningún setjmp. */
@@ -5515,6 +5547,7 @@ static Valor nativa_http_get(VM *v, int argc, Valor *args) {
     Texto *url = (Texto *)args[0].v.obj;
     char comando[4096];
     snprintf(comando, sizeof comando, "curl -s -L '%s' 2>/dev/null", url->datos);
+    run_soltar();   /* curl puede tardar: que otros corran mientras */
     FILE *f = popen(comando, "r");
     if (!f) error_en(0, "http_get: no se pudo ejecutar curl");
     char *buf = NULL;
@@ -5531,6 +5564,7 @@ static Valor nativa_http_get(VM *v, int argc, Valor *args) {
         len += cl;
     }
     pclose(f);
+    run_tomar();
     if (len == 0) {
         if (buf) free(buf);
         return de_texto(nuevo_texto(""));
@@ -5548,6 +5582,7 @@ static Valor nativa_http_post(VM *v, int argc, Valor *args) {
     Texto *body = (Texto *)args[1].v.obj;
     char comando[8192];
     snprintf(comando, sizeof comando, "curl -s -L -X POST -d '%s' '%s' 2>/dev/null", body->datos, url->datos);
+    run_soltar();   /* curl puede tardar: que otros corran mientras */
     FILE *f = popen(comando, "r");
     if (!f) error_en(0, "http_post: no se pudo ejecutar curl");
     char *buf = NULL;
@@ -5564,6 +5599,7 @@ static Valor nativa_http_post(VM *v, int argc, Valor *args) {
         len += cl;
     }
     pclose(f);
+    run_tomar();
     if (len == 0) {
         if (buf) free(buf);
         return de_texto(nuevo_texto(""));
@@ -6051,6 +6087,8 @@ JP_Status jp_vm_create(JP_VM **out_vm, JP_Error *error) {
     v->centinela_defecto.tipo = 250;
     v->centinela_defecto.marcado = 0;
     v->centinela_defecto.siguiente = NULL;
+    v->globales = (Global *)calloc(GLOBALES_MAX, sizeof(Global));
+    if (!v->globales) { free(v); *out_vm = NULL; return JP_ERROR_MEMORY; }
     v->semilla = (uint64_t)0x9E3779B97F4A7C15ULL;
     v->umbral_gc = 8u * 1024u * 1024u;
     v->hilo_dueno = (uintptr_t)&jp_hilo_marca;
@@ -6161,6 +6199,8 @@ void jp_vm_destroy(JP_VM *v) {
     v->bytes_reservados = 0;
     v->umbral_gc = 8u * 1024u * 1024u;
     vm = NULL;
+    free(v->globales);
+    v->globales = NULL;
     free(v);
 }
 
@@ -6991,12 +7031,48 @@ typedef struct {
     Valor args[8];
 } TareaArgs;
 
+/* VM hija para un hilo: comparte el programa, las nativas y los módulos del
+ * padre, copia sus globales (snapshot) y tiene el GC apagado. Así cada hilo
+ * ejecuta con su propia pila de marcos y no se pisan. Deuda conocida: los
+ * objetos que crea el hilo viven hasta que muere el proceso. */
+static VM *vm_hija(VM *padre) {
+    VM *guardado = vm;
+    VM *hijo = NULL;
+    if (jp_vm_create(&hijo, NULL) != JP_OK || !hijo) {
+        vm = guardado;
+        return NULL;
+    }
+    hijo->funciones = padre->funciones;
+    hijo->n_funciones = padre->n_funciones;
+    hijo->funciones_deblob = padre->funciones_deblob;
+    hijo->total_funciones = padre->total_funciones;
+    hijo->cadenas = padre->cadenas;
+    hijo->n_cadenas = padre->n_cadenas;
+    hijo->modulos = padre->modulos;
+    hijo->n_modulos = padre->n_modulos;
+    for (uint32_t i = 0; i < padre->n_nativas_registradas && i < NATIVAS_MAX; i++) {
+        hijo->nativas_por_nombre[i] = padre->nativas_por_nombre[i];
+        hijo->nombres_nativas[i] = padre->nombres_nativas[i];
+    }
+    hijo->n_nativas_registradas = padre->n_nativas_registradas;
+    hijo->globales = padre->globales;   /* globales compartidos entre hilos */
+    hijo->n_globales = padre->n_globales;
+    hijo->args_programa = padre->args_programa;
+    hijo->n_args_programa = padre->n_args_programa;
+    hijo->umbral_gc = (size_t)-1;   /* sin GC en el hijo */
+    vm = guardado;
+    return hijo;
+}
+
 static void *tarea_hilo(void *arg) {
     TareaArgs *ta = (TareaArgs *)arg;
     Tarea *t = ta->tarea;
     JP_VM *v = t->vm;
-    pthread_mutex_lock(&vm_mutex);
+    JP_VM *hijo = vm_hija(v);
+    if (hijo) v = hijo;
     vm = v;
+    pthread_mutex_lock(&vm_mutex);
+    run_tomar();
     JP_Value **argv = NULL;
     if (ta->argc > 0) {
         argv = (JP_Value **)malloc(sizeof(JP_Value *) * ta->argc);
@@ -7014,6 +7090,7 @@ static void *tarea_hilo(void *arg) {
         t->tiene_resultado = 1;
     }
     t->terminada = 1;
+    run_soltar();
     pthread_mutex_unlock(&vm_mutex);
     free(ta);
     return NULL;
@@ -7046,7 +7123,9 @@ static Valor nativa_esperar_tarea(VM *v, int argc, Valor *args) {
     if (argc < 1 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_TAREA)
         error_en(0, "esperar_tarea(tarea) espera una tarea");
     Tarea *t = (Tarea *)args[0].v.obj;
+    run_soltar();   /* la tarea necesita el cerrojo para terminar */
     pthread_join(t->hilo, NULL);
+    run_tomar();
     t->terminada = 1;
     if (t->tiene_resultado) return t->resultado;
     return de_nulo();
@@ -7082,6 +7161,7 @@ static Valor nativa_crear_canal(VM *v, int argc, Valor *args) {
 static Valor nativa_enviar(VM *v, int argc, Valor *args) {
     if (argc < 2 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_CANAL)
         error_en(0, "enviar(canal, valor) espera canal, valor");
+    run_soltar();   /* si el canal está lleno, dejar que otros corran */
     Canal *c = (Canal *)args[0].v.obj;
     pthread_mutex_lock(&c->mutex);
     while (c->count >= c->capacidad && !c->cerrado) {
@@ -7096,12 +7176,14 @@ static Valor nativa_enviar(VM *v, int argc, Valor *args) {
     c->count++;
     pthread_cond_broadcast(&c->cond);
     pthread_mutex_unlock(&c->mutex);
+    run_tomar();
     return de_nulo();
 }
 
 static Valor nativa_recibir(VM *v, int argc, Valor *args) {
     if (argc < 1 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_CANAL)
         error_en(0, "recibir(canal) espera un canal");
+    run_soltar();   /* si no hay nada, dejar que otros corran */
     Canal *c = (Canal *)args[0].v.obj;
     pthread_mutex_lock(&c->mutex);
     while (c->count == 0 && !c->cerrado) {
@@ -7116,6 +7198,7 @@ static Valor nativa_recibir(VM *v, int argc, Valor *args) {
     c->count--;
     pthread_cond_broadcast(&c->cond);
     pthread_mutex_unlock(&c->mutex);
+    run_tomar();
     return val;
 }
 
@@ -7139,6 +7222,509 @@ static Valor nativa_cancelar_tarea(VM *v, int argc, Valor *args) {
     return de_nulo();
 }
 
+/* ----------------------------------------------------- servir(puerto, funcion [, anfitrion])
+ *
+ * Servidor HTTP de verdad: bind + listen síncronos (cuando servir() devuelve,
+ * el puerto ya está escuchando) y un hilo de aceptación en segundo plano.
+ * Cada petición se convierte en un diccionario
+ *     {metodo, ruta, url, consulta, cabeceras, cuerpo, json}
+ * y se llama a la función JP del usuario con él. La respuesta puede ser un
+ * texto o un diccionario {cuerpo, estado, tipo, cabeceras, archivo} (lo que
+ * produce biblioteca/web.jp). A diferencia de http_servir (por nombre de
+ * función), aquí el manejador es una función/cierre de verdad: captura `este`
+ * y sus upvalues.
+ */
+
+typedef struct {
+    VM *v;
+    VM *hijo;                /* VM propia del hilo del servidor */
+    Valor manejador;
+    int servidor;            /* socket ya en escucha */
+} ServidorHilo;
+
+/* Buffer crudo con malloc (no GC) para armar la respuesta fuera del cerrojo. */
+typedef struct {
+    char *datos;
+    size_t usado, capacidad;
+} BufCrudo;
+
+static void bufc_crear(BufCrudo *b, size_t capacidad) {
+    b->datos = (char *)malloc(capacidad);
+    b->usado = 0;
+    b->capacidad = capacidad;
+    if (b->datos) b->datos[0] = '\0';
+}
+
+static void bufc_poner(BufCrudo *b, const char *texto, size_t largo) {
+    if (b->usado + largo + 1 > b->capacidad) {
+        while (b->usado + largo + 1 > b->capacidad) b->capacidad *= 2;
+        b->datos = (char *)realloc(b->datos, b->capacidad);
+    }
+    memcpy(b->datos + b->usado, texto, largo);
+    b->usado += largo;
+    b->datos[b->usado] = '\0';
+}
+
+static void bufc_texto(BufCrudo *b, const char *texto) { bufc_poner(b, texto, strlen(texto)); }
+
+static const char *razon_http(int estado) {
+    switch (estado) {
+    case 200: return "OK";
+    case 201: return "Created";
+    case 204: return "No Content";
+    case 301: return "Moved Permanently";
+    case 302: return "Found";
+    case 400: return "Bad Request";
+    case 403: return "Forbidden";
+    case 404: return "Not Found";
+    case 405: return "Method Not Allowed";
+    case 500: return "Internal Server Error";
+    default:  return "OK";
+    }
+}
+
+static const char *tipo_por_extension(const char *ruta) {
+    const char *punto = strrchr(ruta, '.');
+    if (!punto) return "application/octet-stream";
+    if (!strcmp(punto, ".html") || !strcmp(punto, ".htm")) return "text/html; charset=utf-8";
+    if (!strcmp(punto, ".css"))  return "text/css; charset=utf-8";
+    if (!strcmp(punto, ".js"))   return "text/javascript; charset=utf-8";
+    if (!strcmp(punto, ".json")) return "application/json; charset=utf-8";
+    if (!strcmp(punto, ".svg"))  return "image/svg+xml";
+    if (!strcmp(punto, ".png"))  return "image/png";
+    if (!strcmp(punto, ".jpg") || !strcmp(punto, ".jpeg")) return "image/jpeg";
+    if (!strcmp(punto, ".ico"))  return "image/x-icon";
+    if (!strcmp(punto, ".txt"))  return "text/plain; charset=utf-8";
+    return "application/octet-stream";
+}
+
+/* Divide "a=1&b=dos" en el dict consulta. Sin decodificar (los valores
+ * llegan tal como vienen en la URL). */
+static void peticion_consulta(Dicto *consulta, const char *cadena) {
+    const char *p = cadena;
+    while (*p) {
+        const char *fin = strchr(p, '&');
+        if (!fin) fin = p + strlen(p);
+        const char *igual = memchr(p, '=', (size_t)(fin - p));
+        if (igual && igual > p) {
+            dicto_poner(consulta, nuevo_texto_largo(p, (uint32_t)(igual - p)),
+                        de_texto(nuevo_texto_largo(igual + 1, (uint32_t)(fin - igual - 1))));
+        } else if (fin > p) {
+            dicto_poner(consulta, nuevo_texto_largo(p, (uint32_t)(fin - p)), de_texto(nuevo_texto("")));
+        }
+        if (!*fin) break;
+        p = fin + 1;
+    }
+}
+
+/* Un cuerpo que no es texto (lista o dict) sale como JSON; un texto sale tal
+ * cual. Devuelve malloc que el llamador libera. */
+static char *cuerpo_a_bytes(Valor cuerpo, const char **tipo, size_t *largo) {
+    if (cuerpo.etiqueta == T_OBJ && cuerpo.v.obj->tipo == O_TEXTO) {
+        Texto *t = (Texto *)cuerpo.v.obj;
+        char *datos = (char *)malloc(t->largo + 1);
+        memcpy(datos, t->datos, t->largo);
+        datos[t->largo] = '\0';
+        *largo = t->largo;
+        return datos;
+    }
+    if (cuerpo.etiqueta == T_OBJ && (cuerpo.v.obj->tipo == O_LISTA || cuerpo.v.obj->tipo == O_DICTO)) {
+        BufCrudo b;
+        bufc_crear(&b, 256);
+        Buffer jb;
+        jb.datos = memoria(64);
+        jb.usado = 0;
+        jb.capacidad = 64;
+        jb.datos[0] = '\0';
+        json_escribir_valor(&jb, cuerpo);
+        bufc_poner(&b, jb.datos, jb.usado);
+        free(jb.datos);
+        *largo = b.usado;
+        if (*tipo == NULL || strcmp(*tipo, "text/plain; charset=utf-8") == 0)
+            *tipo = "application/json; charset=utf-8";
+        return b.datos;
+    }
+    char *datos = (char *)malloc(1);
+    datos[0] = '\0';
+    *largo = 0;
+    return datos;
+}
+
+/* Bucle de aceptación del servidor. Corre en un hilo aparte hasta que el
+ * proceso muere. Cada petición llama al manejador JP bajo el cerrojo global. */
+static void *servidor_hilo(void *datos) {
+    ServidorHilo *s = (ServidorHilo *)datos;
+    vm = s->hijo;   /* este hilo corre con su propia VM */
+    while (1) {
+        struct sockaddr_in cliente_addr;
+        socklen_t cliente_len = sizeof(cliente_addr);
+        int cliente = accept(s->servidor, (struct sockaddr *)&cliente_addr, &cliente_len);
+        if (cliente < 0) continue;
+
+        size_t capacidad = 8192;
+        char *buffer = (char *)malloc(capacidad);
+        ssize_t leido = recv(cliente, buffer, capacidad - 1, 0);
+        if (leido <= 0) { free(buffer); close(cliente); continue; }
+        buffer[leido] = '\0';
+        /* Leer más datos si hay Content-Length */
+        char *cl_header = strstr(buffer, "Content-Length:");
+        if (cl_header) {
+            int content_length = atoi(cl_header + 15);
+            int body_received = 0;
+            char *body_start = strstr(buffer, "\r\n\r\n");
+            if (body_start) body_received = leido - (int)(body_start + 4 - buffer);
+            while (body_received < content_length) {
+                if ((size_t)leido + 8192 + 1 > capacidad) {
+                    capacidad *= 2;
+                    buffer = (char *)realloc(buffer, capacidad);
+                }
+                ssize_t extra = recv(cliente, buffer + leido, capacidad - 1 - leido, 0);
+                if (extra <= 0) break;
+                leido += extra;
+                buffer[leido] = '\0';
+                body_start = strstr(buffer, "\r\n\r\n");
+                if (body_start) body_received = leido - (int)(body_start + 4 - buffer);
+            }
+        }
+
+        /* Línea de petición: "GET /ruta?consulta HTTP/1.1" */
+        char metodo[16] = "GET";
+        char destino[2048] = "/";
+        char *linea_fin = strstr(buffer, "\r\n");
+        if (linea_fin) *linea_fin = '\0';
+        sscanf(buffer, "%15s %2047s", metodo, destino);
+        if (linea_fin) *linea_fin = '\r';
+
+        /* Cuerpo y cabeceras */
+        char *cuerpo_inicio = strstr(buffer, "\r\n\r\n");
+        size_t largo_cuerpo = 0;
+        if (cuerpo_inicio) { cuerpo_inicio += 4; largo_cuerpo = strlen(cuerpo_inicio); }
+        else cuerpo_inicio = (char *)"";
+        char *cuerpo = (char *)malloc(largo_cuerpo + 1);
+        memcpy(cuerpo, cuerpo_inicio, largo_cuerpo);
+        cuerpo[largo_cuerpo] = '\0';
+
+        /* Ruta sin consulta y consulta */
+        char *signo = strchr(destino, '?');
+        const char *cadena_consulta = "";
+        if (signo) { *signo = '\0'; cadena_consulta = signo + 1; }
+
+        pthread_mutex_lock(&vm_mutex);
+        VM *hv = s->hijo ? s->hijo : s->v;
+        vm = hv;
+        run_tomar();
+        Valor resultado = de_nulo();
+        int fallo = 0;
+        char mensaje_error[256] = "";
+
+        /* Armamos la petición como dict {metodo, ruta, url, consulta,
+         * cabeceras, cuerpo, json} y llamamos al manejador. */
+        int salto_previo = hv->salto_armado;
+        jmp_buf salto_anterior;
+        memcpy(&salto_anterior, &hv->salto_error, sizeof(jmp_buf));
+        jmp_buf salto_peticion;
+        if (setjmp(salto_peticion) == 0) {
+            hv->salto_armado = 1;
+            memcpy(&hv->salto_error, &salto_peticion, sizeof(jmp_buf));
+
+            Dicto *consulta = nuevo_dicto();
+            peticion_consulta(consulta, cadena_consulta);
+            Dicto *cabeceras = nuevo_dicto();
+            {
+                char *linea = buffer;
+                char *fin_cabeceras = strstr(buffer, "\r\n\r\n");
+                /* saltar la línea de petición */
+                char *nl = strchr(linea, '\n');
+                if (nl) linea = nl + 1;
+                while (linea && linea < fin_cabeceras) {
+                    char *fin = strstr(linea, "\r\n");
+                    if (!fin) break;
+                    char *dos_puntos = memchr(linea, ':', (size_t)(fin - linea));
+                    if (dos_puntos) {
+                        const char *nombre = linea;
+                        size_t largo_nombre = (size_t)(dos_puntos - linea);
+                        const char *valor = dos_puntos + 1;
+                        while (*valor == ' ' || *valor == '\t') valor++;
+                        size_t largo_valor = (size_t)(fin - valor);
+                        dicto_poner(cabeceras,
+                            nuevo_texto_largo(nombre, (uint32_t)largo_nombre),
+                            de_texto(nuevo_texto_largo(valor, (uint32_t)largo_valor)));
+                    }
+                    linea = fin + 2;
+                }
+            }
+            Dicto *peticion = nuevo_dicto();
+            dicto_poner(peticion, nuevo_texto("metodo"), de_texto(nuevo_texto(metodo)));
+            dicto_poner(peticion, nuevo_texto("ruta"), de_texto(nuevo_texto(destino)));
+            dicto_poner(peticion, nuevo_texto("url"),
+                        de_texto(nuevo_texto_largo(destino, (uint32_t)(strlen(destino) + strlen(cadena_consulta) + (cadena_consulta[0] ? 1 : 0)))));
+            dicto_poner(peticion, nuevo_texto("consulta"), de_objeto((Obj *)consulta));
+            dicto_poner(peticion, nuevo_texto("cabeceras"), de_objeto((Obj *)cabeceras));
+            dicto_poner(peticion, nuevo_texto("cuerpo"), de_texto(nuevo_texto_largo(cuerpo, (uint32_t)largo_cuerpo)));
+
+            /* json: el cuerpo parseado si parece JSON */
+            Valor json = de_nulo();
+            if (largo_cuerpo && (cuerpo[0] == '{' || cuerpo[0] == '[')) {
+                Texto *tj = nuevo_texto_largo(cuerpo, (uint32_t)largo_cuerpo);
+                Json j = {tj, 0};
+                json = json_valor(&j);
+            }
+            dicto_poner(peticion, nuevo_texto("json"), json);
+
+            Valor pet = de_objeto((Obj *)peticion);
+            resultado = llamar_valor(s->manejador, 1, &pet);
+        } else {
+            fallo = 1;
+            snprintf(mensaje_error, sizeof mensaje_error, "error en el manejador");
+        }
+        hv->salto_armado = salto_previo;
+        memcpy(&hv->salto_error, &salto_anterior, sizeof(jmp_buf));
+        run_soltar();
+        pthread_mutex_unlock(&vm_mutex);
+        free(cuerpo);
+
+        /* Respuesta */
+        int estado = 200;
+        const char *tipo = NULL;
+        BufCrudo cuerpo_respuesta;
+        bufc_crear(&cuerpo_respuesta, 256);
+        BufCrudo cabeceras_extra;
+        bufc_crear(&cabeceras_extra, 64);
+
+        if (fallo) {
+            estado = 500;
+            tipo = "text/plain; charset=utf-8";
+            bufc_texto(&cuerpo_respuesta, mensaje_error);
+        } else if (resultado.etiqueta == T_OBJ && resultado.v.obj->tipo == O_DICTO) {
+            Dicto *r = (Dicto *)resultado.v.obj;
+            Valor *v_estado = dicto_buscar(r, nuevo_texto("estado"));
+            if (v_estado && v_estado->etiqueta == T_INT) estado = (int)v_estado->v.entero;
+            Valor *v_tipo = dicto_buscar(r, nuevo_texto("tipo"));
+            if (v_tipo && v_tipo->etiqueta == T_OBJ && v_tipo->v.obj->tipo == O_TEXTO)
+                tipo = ((Texto *)v_tipo->v.obj)->datos;
+            Valor *v_extra = dicto_buscar(r, nuevo_texto("cabeceras"));
+            if (v_extra && v_extra->etiqueta == T_OBJ && v_extra->v.obj->tipo == O_DICTO) {
+                Dicto *extra = (Dicto *)v_extra->v.obj;
+                for (uint32_t i = 0; i < extra->largo; i++) {
+                    bufc_texto(&cabeceras_extra, extra->entradas[i].clave->datos);
+                    bufc_texto(&cabeceras_extra, ": ");
+                    Valor val = extra->entradas[i].valor;
+                    if (val.etiqueta == T_OBJ && val.v.obj->tipo == O_TEXTO)
+                        bufc_texto(&cabeceras_extra, ((Texto *)val.v.obj)->datos);
+                    else if (val.etiqueta == T_INT || val.etiqueta == T_DBL) {
+                        char numero[64];
+                        texto_de(val, numero, sizeof numero);
+                        bufc_texto(&cabeceras_extra, numero);
+                    }
+                    bufc_texto(&cabeceras_extra, "\r\n");
+                }
+            }
+            Valor *v_archivo = dicto_buscar(r, nuevo_texto("archivo"));
+            if (v_archivo && v_archivo->etiqueta == T_OBJ && v_archivo->v.obj->tipo == O_TEXTO) {
+                const char *ruta_archivo = ((Texto *)v_archivo->v.obj)->datos;
+                FILE *a = fopen(ruta_archivo, "rb");
+                if (a) {
+                    if (!tipo) tipo = tipo_por_extension(ruta_archivo);
+                    char pedazo[4096];
+                    size_t leidos;
+                    while ((leidos = fread(pedazo, 1, sizeof pedazo, a)) > 0)
+                        bufc_poner(&cuerpo_respuesta, pedazo, leidos);
+                    fclose(a);
+                } else {
+                    estado = 404;
+                    tipo = "text/plain; charset=utf-8";
+                    bufc_texto(&cuerpo_respuesta, "no existe el archivo: ");
+                    bufc_texto(&cuerpo_respuesta, ruta_archivo);
+                }
+            } else {
+                Valor *v_cuerpo = dicto_buscar(r, nuevo_texto("cuerpo"));
+                Valor cuerpo_val = v_cuerpo ? *v_cuerpo : de_texto(nuevo_texto(""));
+                size_t largo_bytes = 0;
+                char *bytes = cuerpo_a_bytes(cuerpo_val, &tipo, &largo_bytes);
+                bufc_poner(&cuerpo_respuesta, bytes, largo_bytes);
+                free(bytes);
+            }
+        } else if (resultado.etiqueta == T_OBJ && (resultado.v.obj->tipo == O_LISTA)) {
+            tipo = "application/json; charset=utf-8";
+            Buffer jb;
+            jb.datos = memoria(64); jb.usado = 0; jb.capacidad = 64; jb.datos[0] = '\0';
+            json_escribir_valor(&jb, resultado);
+            bufc_poner(&cuerpo_respuesta, jb.datos, jb.usado);
+            free(jb.datos);
+        } else {
+            /* texto u otro valor: sale como texto plano (o JSON si parece) */
+            char convertido[16384];
+            texto_de(resultado, convertido, sizeof convertido);
+            size_t largo_convertido = strlen(convertido);
+                if (!tipo) {
+                    if (largo_convertido && (convertido[0] == '{' || convertido[0] == '['))
+                        tipo = "application/json; charset=utf-8";
+                    else if (largo_convertido > 4 && (!strncmp(convertido, "<html", 5) || !strncmp(convertido, "<!DOC", 5)))
+                        tipo = "text/html; charset=utf-8";
+                    else
+                        tipo = "text/plain; charset=utf-8";
+                }
+                bufc_poner(&cuerpo_respuesta, convertido, largo_convertido);
+        }
+
+        if (!tipo) tipo = "text/plain; charset=utf-8";
+        BufCrudo respuesta;
+        bufc_crear(&respuesta, cuerpo_respuesta.usado + 512);
+        bufc_texto(&respuesta, "HTTP/1.1 ");
+        {
+            char linea_estado[64];
+            snprintf(linea_estado, sizeof linea_estado, "%d %s\r\n", estado, razon_http(estado));
+            bufc_texto(&respuesta, linea_estado);
+        }
+        bufc_texto(&respuesta, "Content-Type: ");
+        bufc_texto(&respuesta, tipo);
+        bufc_texto(&respuesta, "\r\n");
+        {
+            char linea_largo[64];
+            snprintf(linea_largo, sizeof linea_largo, "Content-Length: %zu\r\n", cuerpo_respuesta.usado);
+            bufc_texto(&respuesta, linea_largo);
+        }
+        {
+            char linea_conexion[32] = "Connection: close\r\n\r\n";
+            bufc_texto(&respuesta, linea_conexion);
+        }
+        if (cabeceras_extra.usado) bufc_poner(&respuesta, cabeceras_extra.datos, cabeceras_extra.usado);
+        bufc_poner(&respuesta, cuerpo_respuesta.datos, cuerpo_respuesta.usado);
+
+        size_t enviado = 0;
+        while (enviado < respuesta.usado) {
+            ssize_t n = send(cliente, respuesta.datos + enviado, respuesta.usado - enviado, 0);
+            if (n <= 0) break;
+            enviado += (size_t)n;
+        }
+        free(respuesta.datos);
+        free(cuerpo_respuesta.datos);
+        free(cabeceras_extra.datos);
+        free(buffer);
+        close(cliente);
+    }
+    return NULL;
+}
+
+
+/* servir(puerto, manejador [, anfitrion]): bind+listen síncronos, aceptación
+ * en hilo aparte. Devuelve nulo; el programa puede seguir (p. ej. esperar()). */
+static Valor nativa_servir(VM *v, int argc, Valor *args) {
+    if (argc < 2 || args[0].etiqueta != T_INT || args[1].etiqueta != T_OBJ)
+        error_en(0, "servir(puerto, funcion, [anfitrion]) espera entero, función");
+    int puerto = (int)args[0].v.entero;
+    Valor manejador = args[1];
+
+    int servidor = socket(AF_INET, SOCK_STREAM, 0);
+    if (servidor < 0) error_en(0, "servir: no se pudo crear socket");
+    int opt = 1;
+    setsockopt(servidor, SOL_SOCKET, SO_REUSEADDR, &opt, sizeof(opt));
+    struct sockaddr_in direccion;
+    memset(&direccion, 0, sizeof direccion);
+    direccion.sin_family = AF_INET;
+    direccion.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+    direccion.sin_port = htons((uint16_t)puerto);
+    if (bind(servidor, (struct sockaddr *)&direccion, sizeof direccion) < 0) {
+        close(servidor);
+        error_en(0, "servir: no se pudo hacer bind en el puerto %d", puerto);
+    }
+    if (listen(servidor, 128) < 0) {
+        close(servidor);
+        error_en(0, "servir: no se pudo escuchar");
+    }
+
+    /* El manejador vive en una global oculta para que el GC no lo suelte. */
+    static int n_servidores = 0;
+    char nombre_oculto[64];
+    snprintf(nombre_oculto, sizeof nombre_oculto, "__servidor_%d", n_servidores++);
+    definir_global(nombre_oculto, manejador);
+
+    ServidorHilo *s = (ServidorHilo *)malloc(sizeof(ServidorHilo));
+    s->v = v;
+    s->hijo = vm_hija(v);
+    s->manejador = manejador;
+    s->servidor = servidor;
+    pthread_t hilo;
+    pthread_create(&hilo, NULL, servidor_hilo, s);
+    pthread_detach(hilo);
+    return de_nulo();
+}
+
+/* correo(destino, asunto, cuerpo): si hay JP_SMTP=host:puerto hace una
+ * conversación SMTP real; si no, deja el correo como .eml en la carpeta
+ * JP_CORREOS_SALIDA (por defecto correos-enviados/), para scripts y pruebas
+ * sin servidor de correo. */
+static Valor nativa_correo(VM *v, int argc, Valor *args) {
+    (void)v;
+    if (argc < 3 || args[0].etiqueta != T_OBJ || args[0].v.obj->tipo != O_TEXTO
+        || args[1].etiqueta != T_OBJ || args[1].v.obj->tipo != O_TEXTO
+        || args[2].etiqueta != T_OBJ || args[2].v.obj->tipo != O_TEXTO)
+        error_en(0, "correo(destino, asunto, cuerpo) espera texto, texto, texto");
+    const char *destino = ((Texto *)args[0].v.obj)->datos;
+    const char *asunto = ((Texto *)args[1].v.obj)->datos;
+    const char *cuerpo = ((Texto *)args[2].v.obj)->datos;
+    const char *de = getenv("JP_CORREO_DE");
+    if (!de || !*de) de = "jp@localhost";
+    const char *smtp = getenv("JP_SMTP");
+
+    if (smtp && *smtp) {
+        char anfitrion[256] = "localhost";
+        int puerto = 25;
+        char *dos_puntos = strchr(smtp, ':');
+        if (dos_puntos) {
+            size_t largo = (size_t)(dos_puntos - smtp);
+            if (largo >= sizeof anfitrion) largo = sizeof anfitrion - 1;
+            memcpy(anfitrion, smtp, largo);
+            anfitrion[largo] = '\0';
+            puerto = atoi(dos_puntos + 1);
+        }
+        struct hostent *entidad = gethostbyname(anfitrion);
+        if (!entidad) error_en(0, "correo: no conozco el host '%s'", anfitrion);
+        int fd = socket(AF_INET, SOCK_STREAM, 0);
+        if (fd < 0) error_en(0, "correo: no se pudo crear socket");
+        struct sockaddr_in dir;
+        memset(&dir, 0, sizeof dir);
+        dir.sin_family = AF_INET;
+        dir.sin_port = htons((uint16_t)puerto);
+        memcpy(&dir.sin_addr, entidad->h_addr_list[0], (size_t)entidad->h_length);
+        if (connect(fd, (struct sockaddr *)&dir, sizeof dir) < 0) {
+            close(fd);
+            error_en(0, "correo: no pude conectar a %s:%d", anfitrion, puerto);
+        }
+        char linea[8192];
+        /* simple conversación SMTP sin TLS */
+        recv(fd, linea, sizeof linea - 1, 0);                     /* 220 */
+        snprintf(linea, sizeof linea, "HELO localhost\r\n"); send(fd, linea, strlen(linea), 0);
+        recv(fd, linea, sizeof linea - 1, 0);                     /* 250 */
+        snprintf(linea, sizeof linea, "MAIL FROM:<%s>\r\n", de); send(fd, linea, strlen(linea), 0);
+        recv(fd, linea, sizeof linea - 1, 0);
+        snprintf(linea, sizeof linea, "RCPT TO:<%s>\r\n", destino); send(fd, linea, strlen(linea), 0);
+        recv(fd, linea, sizeof linea - 1, 0);
+        snprintf(linea, sizeof linea, "DATA\r\n"); send(fd, linea, strlen(linea), 0);
+        recv(fd, linea, sizeof linea - 1, 0);                     /* 354 */
+        snprintf(linea, sizeof linea,
+            "From: %s\r\nTo: %s\r\nSubject: %s\r\n\r\n%s\r\n.\r\n", de, destino, asunto, cuerpo);
+        send(fd, linea, strlen(linea), 0);
+        recv(fd, linea, sizeof linea - 1, 0);                     /* 250 */
+        snprintf(linea, sizeof linea, "QUIT\r\n"); send(fd, linea, strlen(linea), 0);
+        close(fd);
+        return de_nulo();
+    }
+
+    /* Sin SMTP: dejar el .eml en la carpeta de salida. */
+    const char *carpeta = getenv("JP_CORREOS_SALIDA");
+    if (!carpeta || !*carpeta) carpeta = "correos-enviados";
+    mkdir(carpeta, 0755);
+    static int contador = 0;
+    char ruta[1024];
+    snprintf(ruta, sizeof ruta, "%s/correo-%d-%d.eml", carpeta, (int)time(NULL), contador++);
+    FILE *a = fopen(ruta, "w");
+    if (!a) error_en(0, "correo: no pude escribir %s", ruta);
+    fprintf(a, "From: %s\r\nTo: %s\r\nSubject: %s\r\n\r\n%s\r\n", de, destino, asunto, cuerpo);
+    fclose(a);
+    printf("correo dejado en %s\n", ruta);
+    return de_nulo();
+}
 
 /* ----------------------------------------------------- Servidor HTTP */
 static Valor nativa_http_servir(VM *v, int argc, Valor *args) {
@@ -7400,6 +7986,10 @@ static void instalar_nativas_estandar(JP_VM *v) {
     instalar_nativa("enviar", 2, nativa_enviar);
     instalar_nativa("recibir", 1, nativa_recibir);
     instalar_nativa("cerrar_canal", 1, nativa_cerrar_canal);
+    instalar_nativa("servir", -1, nativa_servir);
+    instalar_nativa("correo", 3, nativa_correo);
+    instalar_nativa("canal", -1, nativa_crear_canal);
+    instalar_nativa("tarea", -1, nativa_iniciar_tarea);
 }
 
 /* El ejecutable de línea de comandos se compila con -DJP_RUNTIME_LIB para

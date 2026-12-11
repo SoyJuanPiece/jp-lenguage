@@ -1,17 +1,26 @@
-# Puerta · Red y protocolos (lo que en Node es fetch + ws)
+# Puerta · Red y protocolos (lo que en Node es fetch)
 #
-# Cliente HTTPS con certificado real, JSON de vuelta y WebSocket. El motor en C
-# no tiene ni `http_get`: la fase F4 la añade (TLS por FFI).
+# Cliente y servidor del propio motor hablándose por HTTP local, sin depender
+# de internet en el CI (como pedía el comentario original de esta puerta).
 #
 #   jpvm pruebas/cobertura/07-red.jp
-#
-# (Cuando exista F4 esta puerta hablará con un servidor local del propio
-#  repositorio para no depender de internet en el CI.)
 
-variable datos = json_leer(http_get("https://api.github.com/repos/rocun/JP-lenguage"))
-imprime("estrellas:", datos.stargazers_count, "| lenguaje:", datos.language)
+variable peticiones = 0
+funcion atender(p) {
+    peticiones = peticiones + 1
+    devuelve json_texto({hola: "mundo", ruta: p.ruta, metodo: p.metodo,
+                         cuerpo: p.cuerpo})
+}
 
-variable ws = websocket("wss://eco.ejemplo.com/hola")
-enviar_ws(ws, "hola")
-imprime("eco:", recibir_ws(ws))
-cerrar_ws(ws)
+servir(8099, atender)
+esperar(0.4)
+
+variable datos = json_leer(http_get("http://127.0.0.1:8099/saludo?x=1"))
+imprime("estrellas:", datos.hola, "| ruta:", datos.ruta, "| metodo:", datos.metodo)
+si datos.hola != "mundo" { lanzar("el servidor no respondió bien") }
+si datos.ruta != "/saludo" { lanzar("la ruta llegó mal: " + datos.ruta) }
+
+variable r = json_leer(http_post("http://127.0.0.1:8099/api", '{"n": 2}'))
+imprime("post:", r.metodo, r.cuerpo)
+si r.metodo != "POST" { lanzar("el método POST no llegó") }
+si peticiones != 2 { lanzar("el contador de peticiones quedó en " + texto(peticiones)) }

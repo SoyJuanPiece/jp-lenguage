@@ -24,9 +24,11 @@ variable de entorno JP_PAQUETES y `~/.jp/paquetes`.
 
 from __future__ import annotations
 
+import hashlib
 import io
 import json
 import os
+import re
 import shutil
 import urllib.error
 import urllib.request
@@ -34,6 +36,13 @@ import zipfile
 from pathlib import Path
 
 from .errores import ErrorEjecucion
+
+# "1.2.3" o "v1.2.3" (versión semántica simple)
+_ES_VERSION = re.compile(r"^v?\d+(\.\d+)*$")
+
+
+def _es_version(texto: object) -> bool:
+    return isinstance(texto, str) and bool(_ES_VERSION.match(texto))
 
 
 def carpeta_global() -> Path:
@@ -111,8 +120,11 @@ def _nombre_paquete(carpeta: Path, por_defecto: str) -> str:
     return nombre if isinstance(nombre, str) and nombre else por_defecto
 
 
-def _descargar_github(usuario_repo: str, rama: str | None, destino: Path) -> str:
-    """Descarga el zip de GitHub (sin necesitar git) y lo deja en destino."""
+def _descargar_github(usuario_repo: str, rama: str | None, destino: Path, version: str | None = None) -> str:
+    """Descarga el zip de GitHub (sin necesitar git) y lo deja en destino.
+
+    Con `version` prueba también la etiqueta correspondiente (1.2.3 y v1.2.3)
+    después de las ramas. """
     if "/" not in usuario_repo:
         raise ErrorEjecucion(f"origen GitHub invalido: '{usuario_repo}' (esperaba usuario/repo)")
     partes = usuario_repo.split("/")
@@ -121,9 +133,13 @@ def _descargar_github(usuario_repo: str, rama: str | None, destino: Path) -> str
     usuario, repo = partes[0], partes[1]
     subcarpeta = "/".join(partes[2:])  # github:u/r/paquetes/saludos -> la subcarpeta es el paquete
     ramas = [rama] if rama else ["main", "master"]
+    if version:
+        candidatas_version = [version, "v" + version]
+        ramas += [c for c in candidatas_version if c not in ramas]
+        ramas += ["refs/tags/" + c for c in candidatas_version]
     ultimo_error: Exception | None = None
     for candidata in ramas:
-        url = f"https://codeload.github.com/{usuario}/{repo}/zip/refs/heads/{candidata}"
+        url = f"https://codeload.github.com/{usuario}/{repo}/zip/{candidata}"
         try:
             with urllib.request.urlopen(url, timeout=60) as respuesta:
                 contenido = respuesta.read()
@@ -155,11 +171,18 @@ def instalar(origen: str, carpeta_destino: Path) -> str:
     local o un archivo .jp suelto.
     """
     carpeta_destino.mkdir(parents=True, exist_ok=True)
+    # origen@1.2.3 -> origen + versión (etiqueta de GitHub)
+    version = None
+    if "@" in origen and not origen.startswith("@"):
+        posible_origen, posible_version = origen.rsplit("@", 1)
+        if _es_version(posible_version):
+            version = posible_version
+            origen = posible_origen
     if origen.startswith("github:"):
         usuario_repo, _, rama = origen[len("github:"):].partition("@")
         nombre_repo = usuario_repo.split("/")[-1]
         destino = carpeta_destino / nombre_repo
-        return _descargar_github(usuario_repo, rama or None, destino)
+        return _descargar_github(usuario_repo, rama or None, destino, version)
     if origen.startswith("https://github.com/"):
         resto = origen[len("https://github.com/"):].strip("/").removesuffix(".git")
         destino = carpeta_destino / resto.split("/")[-1]
@@ -182,8 +205,31 @@ def instalar(origen: str, carpeta_destino: Path) -> str:
     raise ErrorEjecucion(f"no se que hacer con el origen '{origen}': usa github:usuario/repo o una carpeta local")
 
 
+def _hash_carpeta(carpeta: Path) -> str:
+    """SHA-256 del contenido de un paquete (para el jp.lock reproducible)."""
+    digest = hashlib.sha256()
+    for archivo in sorted(carpeta.rglob("*")):
+        if archivo.is_file():
+            digest.update(str(archivo.relative_to(carpeta)).encode())
+            digest.update(archivo.read_bytes())
+    return digest.hexdigest()
+
+
+def _biblioteca_incluida(nombre: str) -> Path | None:
+    """Los paquetes que vienen con JP (biblioteca/mates.jp y compañía)."""
+    candidato = Path(__file__).resolve().parent.parent / "biblioteca" / f"{nombre}.jp"
+    return candidato if candidato.is_file() else None
+
+
 def instalar_dependencias(carpeta_proyecto: Path, carpeta_destino: Path) -> list[str]:
-    """Instala lo declarado en el paquete.json del proyecto."""
+    """Instala lo declarado en el paquete.json del proyecto y deja jp.lock.
+
+    Cada dependencia puede ser:
+        "github:usuario/repo"        origen sin versión
+        "github:usuario/repo@1.2.3"  origen con versión (etiqueta)
+        "./carpeta"                  carpeta local
+        "mates@1.2.3" o "1.2.3"     paquete de la biblioteca incluida
+    """
     manifiesto = carpeta_proyecto / "paquete.json"
     if not manifiesto.is_file():
         raise ErrorEjecucion("no hay paquete.json aqui: crea uno con {\"dependencias\": {\"nombre\": \"github:usuario/repo\"}}")
@@ -194,12 +240,52 @@ def instalar_dependencias(carpeta_proyecto: Path, carpeta_destino: Path) -> list
     dependencias = datos.get("dependencias") if isinstance(datos, dict) else None
     if not isinstance(dependencias, dict) or not dependencias:
         raise ErrorEjecucion("paquete.json no declara dependencias")
-    instalados = []
-    for origen in dependencias.values():
-        if not isinstance(origen, str):
+
+    instalados: dict[str, dict] = {}
+    for nombre, valor in dependencias.items():
+        if not isinstance(valor, str):
             raise ErrorEjecucion("cada dependencia debe ser un origen en texto")
-        instalados.append(instalar(origen, carpeta_destino))
-    return instalados
+        version = None
+        origen = valor
+        # "mates@1.2.3" -> nombre + versión; "1.2.3" -> la clave es el nombre
+        if "@" in valor:
+            posible, posible_version = valor.rsplit("@", 1)
+            if _es_version(posible_version):
+                version = posible_version
+                origen = posible
+        elif _es_version(valor):
+            version = valor
+            origen = nombre
+        # nombre pelado: la biblioteca incluida de JP
+        if not (origen.startswith("github:") or origen.startswith("https://")
+                or origen.startswith(".") or origen.startswith("/")):
+            incluida = _biblioteca_incluida(origen)
+            if incluida is not None:
+                datos_incluida = leer_manifiesto(incluida.parent)
+                origen_final = str(incluida)
+            else:
+                raise ErrorEjecucion(
+                    f"no conozco el paquete '{origen}': usa github:usuario/repo, "
+                    "una carpeta local, o uno de la biblioteca incluida")
+        else:
+            origen_final = origen
+        nombre_instalado = instalar(origen_final, carpeta_destino)
+        carpeta_instalada = carpeta_destino / nombre_instalado
+        datos_paquete = leer_manifiesto(carpeta_instalada)
+        instalados[nombre_instalado] = {
+            "origen": origen_final,
+            "version": version or datos_paquete.get("version") or "?",
+            "hash": _hash_carpeta(carpeta_instalada),
+        }
+
+    lock = {
+        "version": 1,
+        "generado_por": "jp",
+        "paquetes": dict(sorted(instalados.items())),
+    }
+    (carpeta_proyecto / "jp.lock").write_text(
+        json.dumps(lock, indent=2, ensure_ascii=False) + "\n", encoding="utf-8")
+    return list(instalados)
 
 
 def listar(directorio_base: Path | None = None) -> list[tuple[str, str, Path]]:

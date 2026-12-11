@@ -49,6 +49,8 @@ from jp.arbol import (  # noqa: E402
     NodoNumero,
     NodoPara,
     NodoPrograma,
+    NodoProducir,
+    NodoGenerar,
     NodoRango,
     NodoRetorna,
     NodoRomper,
@@ -186,6 +188,10 @@ def nombre_nodo(nodo) -> str:
         return "CONTINUAR"
     if isinstance(nodo, NodoLanzar):
         return "LANZAR"
+    if isinstance(nodo, NodoProducir):
+        return "PRODUCIR"
+    if isinstance(nodo, NodoGenerar):
+        return "GENERAR"
     if isinstance(nodo, NodoImportar):
         return "IMPORTAR"
     if isinstance(nodo, NodoClase):
@@ -280,6 +286,11 @@ def volcar(nodo, nivel: int, lineas: list[str]) -> None:
     elif isinstance(nodo, NodoLanzar):
         if nodo.expresion is not None:
             hijo(nodo.expresion)
+    elif isinstance(nodo, NodoProducir):
+        if nodo.valor is not None:
+            hijo(nodo.valor)
+    elif isinstance(nodo, NodoGenerar):
+        hijo(nodo.llamada)
     elif isinstance(nodo, NodoClase):
         for metodo in nodo.metodos:
             hijo(metodo)

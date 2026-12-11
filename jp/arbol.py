@@ -232,6 +232,20 @@ class NodoRetorna(Nodo):
 
 
 @dataclass
+class NodoProducir(Nodo):
+    """producir expr (o 'producir' pelado): cede un valor en un generador."""
+    valor: Nodo | None
+    linea: int = 0
+
+
+@dataclass
+class NodoGenerar(Nodo):
+    """generar f(args): crea un generador sin ejecutar el cuerpo."""
+    llamada: NodoLlamada
+    linea: int = 0
+
+
+@dataclass
 class NodoRomper(Nodo):
     linea: int = 0
 

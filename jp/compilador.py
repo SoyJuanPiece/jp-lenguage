@@ -49,6 +49,8 @@ from .arbol import (
     NodoPrograma,
     NodoRango,
     NodoRetorna,
+    NodoProducir,
+    NodoGenerar,
     NodoRomper,
     NodoSi,
     NodoUnario,
@@ -295,6 +297,14 @@ class Compilador:
             # (el valor ya quedó en la pila, debajo de lo que el finalmente use).
             self._emitir_cierre_intentos(chunk, 0, nodo.linea)
             self._emitir(chunk, Codigo.RETORNAR, linea=nodo.linea)
+            return
+
+        if tipo is NodoProducir:
+            if nodo.valor is not None:
+                self._expresion(nodo.valor, chunk)
+            else:
+                self._emitir(chunk, Codigo.NULO, linea=nodo.linea)
+            self._emitir(chunk, Codigo.PRODUCIR, linea=nodo.linea)
             return
 
         if tipo is NodoRomper:
@@ -677,6 +687,20 @@ class Compilador:
             self._llamada(nodo, chunk)
             return
 
+        if tipo is NodoGenerar:
+            # Igual que una llamada (callee + args en pila), pero termina en
+            # GEN_CREAR: deja un GeneradorJP sin ejecutar el cuerpo.
+            llamada = nodo.llamada
+            if llamada.seguro:
+                raise ErrorEjecucion(
+                    "'generar' no admite llamadas seguras '?.'", nodo.linea
+                )
+            self._expresion(llamada.callee, chunk)
+            for argumento in llamada.argumentos:
+                self._expresion(argumento, chunk)
+            self._emitir(chunk, Codigo.GEN_CREAR, len(llamada.argumentos), nodo.linea)
+            return
+
         raise ErrorEjecucion(f"expresión desconocida para el compilador: {tipo.__name__}", getattr(nodo, "linea", 0))
 
     def _binario(self, nodo: NodoBinario, chunk: Chunk) -> None:
@@ -799,9 +823,25 @@ class Compilador:
         # La VM lee el retorno esperado del propio chunk al ejecutar RETORNAR.
         chunk.tipo_retorno_esperado = nodo.tipo_retorno
         chunk.nombre_funcion = nodo.nombre
+        chunk.es_generador = _contiene_producir(nodo.cuerpo)
         tipos = list(nodo.tipos or [])
         tipos += [None] * (len(nodo.parametros) - len(tipos))
         return FunCerrada(nodo.nombre, chunk, len(nodo.parametros), list(nodo.parametros), defectos_chunks, tipos, nodo.tipo_retorno)
+
+
+def _contiene_producir(nodo) -> bool:
+    """¿Hay un 'producir' en este cuerpo (sin entrar en funciones anidadas)?"""
+    if isinstance(nodo, NodoProducir):
+        return True
+    if isinstance(nodo, (NodoFuncion, NodoPrograma)):
+        return False  # el 'producir' de una función anidada es suyo
+    if isinstance(nodo, (list, tuple)):
+        return any(_contiene_producir(item) for item in nodo)
+    if hasattr(nodo, "__dataclass_fields__"):
+        return any(
+            _contiene_producir(getattr(nodo, campo)) for campo in nodo.__dataclass_fields__
+        )
+    return False
 
 
 _OP_BINARIOS: dict[str, Codigo] = {

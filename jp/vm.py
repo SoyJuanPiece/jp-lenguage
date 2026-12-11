@@ -22,6 +22,7 @@ from .arbol import NodoPrograma
 from .bytecode import Chunk, Codigo
 from .compilador import FunCerrada, compilar
 from .errores import ErrorEjecucion, ErrorJP
+from .generadores import GeneradorJP
 from .interprete import (
     Cierre,
     ClaseJP,
@@ -121,6 +122,10 @@ class MaquinaVM:
         # largo_frames, ámbito) por cada TRY activo.
         self.manejadores: list[tuple] = []
         self.error_actual: object = ""
+        # Gancho de 'producir': solo lo trae el hilo de un generador.
+        self._gen_ceder = None
+        # Caché de ops POR máquina (los cierres capturan self).
+        self.ops_cache: dict = {}
         # Nombres globales instalados por el JIT (jp.nativo): DECLARAR no los
         # pisa para que la versión nativa siga viva durante la ejecución.
         self.resguardadas: set[str] = set()
@@ -257,9 +262,7 @@ class MaquinaVM:
                 raise ErrorEjecucion("metodo no valido", linea)
             if len(self.frames) >= _MAX_FRAMES:
                 raise ErrorEjecucion("desbordamiento de pila (¿recursión infinita?)", linea)
-            ops_fun = funcion.fun.chunk.ops
-            if ops_fun is None:
-                ops_fun = self._compilar_ops(funcion.fun.chunk)
+            ops_fun = self._compilar_ops(funcion.fun.chunk)
             ambito_local = self._ambito_de_llamada(
                 funcion, argumentos, linea, este=callee.instancia
             )
@@ -280,11 +283,15 @@ class MaquinaVM:
         if tipo is not Cierre:
             raise ErrorEjecucion(f"este valor no es una función: {jp_a_texto(callee)!r}", linea)
         fun = callee.fun
+        if getattr(fun.chunk, "es_generador", False):
+            raise ErrorEjecucion(
+                f"la función '{fun.nombre or '<anónima>'}' es un generador: "
+                f"usa 'generar {fun.nombre or "f"}(...)' para crearlo",
+                linea,
+            )
         if len(self.frames) >= _MAX_FRAMES:
             raise ErrorEjecucion("desbordamiento de pila (¿recursión infinita?)", linea)
-        ops_fun = fun.chunk.ops
-        if ops_fun is None:
-            ops_fun = self._compilar_ops(fun.chunk)
+        ops_fun = self._compilar_ops(fun.chunk)
         ambito_local = self._ambito_de_llamada(callee, argumentos, linea)
         self.frames.append([None, self.ambito, len(pila), self.globals])
         if callee.globales is not None:
@@ -293,6 +300,27 @@ class MaquinaVM:
         # Los 'intenta' de dentro se atrapan en _correr_ops; los de fuera, no.
         self._correr_ops(ops_fun)
         return pila.pop()
+
+    def _cuerpo_generador(self, callee: Cierre, ambito_local: Ambito):
+        """Cuerpo de un generador para la VM: corre el chunk del cierre en una
+        máquina propia (hilo aparte), con el gancho de 'producir' puesto."""
+        fun = callee.fun
+        globales = callee.globales
+
+        def correr(ceder):
+            maq = MaquinaVM()
+            maq._gen_ceder = ceder
+            if globales is not None:
+                maq.globals = globales
+            maq.ambito = ambito_local
+            ops_fun = maq._compilar_ops(fun.chunk)
+            maq.frames.append([None, None, 0, maq.globals])
+            try:
+                maq._correr_ops(ops_fun)
+            finally:
+                maq.frames.clear()
+
+        return correr
 
     def _instanciar(self, clase: ClaseJP, argumentos: list, linea: int):
         """Clase(args): crea el objeto y llama a su 'iniciar' (si lo tiene)."""
@@ -372,16 +400,22 @@ class MaquinaVM:
     # ---------------- compilación a cierres ----------------
 
     def _compilar_ops(self, chunk: Chunk) -> list:
-        """Convierte el bytecode del chunk en una lista de cierres ejecutables."""
-        if chunk.ops is not None:
-            return chunk.ops
+        """Convierte el bytecode del chunk en una lista de cierres ejecutables.
+
+        La caché es POR MÁQUINA: los cierres capturan self (ambito, globals,
+        frames...), así que dos máquinas nunca comparten ops. Es lo que
+        permite que el hilo de un generador llame a funciones normales."""
+        cache = self.ops_cache
+        ops = cache.get(id(chunk))
+        if ops is not None:
+            return ops
         if chunk._c is None:
             chunk.preparar()
-        ops: list = []
+        ops = []
         for i, (codigo, operando, linea) in enumerate(zip(chunk._c, chunk._o, chunk._l)):
             ops.append(self._op_de(chunk, ops, i, codigo, operando, linea))
         ops.append(lambda: None)  # centinela: acabar el chunk = terminar (los saltos 'fin' apuntan aquí)
-        chunk.ops = ops
+        cache[id(chunk)] = ops
         return ops
 
     def _op_de(self, chunk: Chunk, lista: list, i: int, codigo: Codigo, operando: object, linea: int):
@@ -850,6 +884,8 @@ class MaquinaVM:
                 if en_pares:
                     if isinstance(v, dict):
                         pila.append(IteradorJP(iter(v.items())))
+                    elif isinstance(v, GeneradorJP):
+                        pila.append(IteradorJP(iter(enumerate(v))))
                     elif isinstance(v, (list, str)):
                         pila.append(IteradorJP(iter(enumerate(v))))
                     elif isinstance(v, (int, float)):
@@ -859,7 +895,7 @@ class MaquinaVM:
                             f"'para ... en' espera una lista, cadena, diccionario o número, no {jp_a_texto(v)!r}",
                             linea,
                         )
-                elif isinstance(v, (list, dict, str)):
+                elif isinstance(v, (list, dict, str, GeneradorJP)):
                     pila.append(IteradorJP(iter(v)))
                 elif isinstance(v, (int, float)):  # 'para i en 5' -> 1..5 (como el árbol)
                     pila.append(IteradorJP(iter(range(1, int(v) + 1))))
@@ -1026,6 +1062,41 @@ class MaquinaVM:
 
         # ---------- llamadas y retorno ----------
 
+        if codigo is Codigo.PRODUCIR:
+            def op():
+                ceder = self._gen_ceder
+                if ceder is None:
+                    raise ErrorEjecucion(
+                        "'producir' solo va dentro de una función generadora "
+                        "(se crea con 'generar f(...)')",
+                        linea,
+                    )
+                ceder(pila.pop())
+                return lista[sig]
+            return op
+
+        if codigo is Codigo.GEN_CREAR:
+            n = operando
+
+            def op():
+                callee = pila[-n - 1]
+                argumentos = pila[-n:] if n else []
+                del pila[-n - 1:]
+                if type(callee) is not Cierre or not getattr(
+                    callee.fun.chunk, "es_generador", False
+                ):
+                    raise ErrorEjecucion(
+                        "'generar' espera una función con 'producir', no "
+                        f"{jp_a_texto(callee)!r}",
+                        linea,
+                    )
+                # Los defectos se evalúan aquí (en el hilo del llamador):
+                # el cuerpo, en el hilo del generador.
+                ambito_local = self._ambito_de_llamada(callee, argumentos, linea)
+                pila.append(GeneradorJP(self._cuerpo_generador(callee, ambito_local), linea))
+                return lista[sig]
+            return op
+
         if codigo is Codigo.LLAMAR:
             n = operando
             reanudar = sig  # índice al que vuelve la llamada
@@ -1040,11 +1111,15 @@ class MaquinaVM:
                     return lista[sig]
                 if tipo is Cierre:
                     fun = callee.fun
+                    if getattr(fun.chunk, "es_generador", False):
+                        raise ErrorEjecucion(
+                            f"la función '{fun.nombre or '<anónima>'}' es un generador: "
+                            f"usa 'generar {fun.nombre or "f"}(...)' para crearlo",
+                            linea,
+                        )
                     if len(frames) >= _MAX_FRAMES:
                         raise ErrorEjecucion("desbordamiento de pila (¿recursión infinita?)", linea)
-                    ops_fun = fun.chunk.ops
-                    if ops_fun is None:
-                        ops_fun = self._compilar_ops(fun.chunk)
+                    ops_fun = self._compilar_ops(fun.chunk)
                     ambito_local = self._ambito_de_llamada(callee, argumentos, linea)
                     frames.append([lista[reanudar], self.ambito, len(pila), self.globals])
                     if callee.globales is not None:

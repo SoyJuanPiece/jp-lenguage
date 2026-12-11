@@ -38,6 +38,8 @@ from .arbol import (
     NodoRomper,
     NodoContinuar,
     NodoRetorna,
+    NodoProducir,
+    NodoGenerar,
     NodoSi,
     NodoUnario,
     NodoVariable,
@@ -127,6 +129,8 @@ class Parser:
                 return self._sentencia_fun()
             if self._coincide(TToken.RETORNA):
                 return self._sentencia_retorna()
+            if self._coincide(TToken.PRODUCIR):
+                return self._sentencia_producir()
             if (token := self._coincide(TToken.ROMPER)):
                 return NodoRomper(linea=token.linea)
             if (token := self._coincide(TToken.CONTINUAR)):
@@ -312,6 +316,14 @@ class Parser:
         if token.tipo not in (TToken.PUNTO_Y_COMA, TToken.LLAVE_DER, TToken.FIN_DE_ARCHIVO):
             valor = self._expresion()
         return NodoRetorna(valor=valor, linea=token.linea)
+
+    def _sentencia_producir(self) -> Nodo:
+        token = self._actual()
+        valor = None
+        # Igual que 'retorna': si viene un cierre, no hay valor cedido
+        if token.tipo not in (TToken.PUNTO_Y_COMA, TToken.LLAVE_DER, TToken.FIN_DE_ARCHIVO):
+            valor = self._expresion()
+        return NodoProducir(valor=valor, linea=token.linea)
 
     def _sentencia_si(self) -> Nodo:
         token = self._actual()
@@ -637,6 +649,11 @@ class Parser:
             if token.tipo == TToken.MENOS and isinstance(operando, NodoNumero):
                 return NodoNumero(valor=-operando.valor, linea=token.linea)
             return NodoUnario(operador=token.lexema, operando=operando, linea=token.linea)
+        if (token := self._coincide(TToken.GENERAR)):
+            llamada = self._unario()
+            if not isinstance(llamada, NodoLlamada):
+                raise self._error("tras 'generar' va una llamada: generar f(...)")
+            return NodoGenerar(llamada=llamada, linea=token.linea)
         return self._potencia()
 
     def _potencia(self) -> Nodo:

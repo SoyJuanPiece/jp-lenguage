@@ -77,6 +77,8 @@ class TToken(Enum):
     CLASE = auto()        # clase
     HEREDA = auto()       # hereda
     EXTERNO = auto()      # externo
+    PRODUCIR = auto()     # producir (generadores)
+    GENERAR = auto()      # generar (generadores)
 
     # Especiales
     FIN_DE_ARCHIVO = auto()
@@ -122,6 +124,8 @@ PALABRAS_CLAVE: dict[str, TToken] = {
     "clase": TToken.CLASE,
     "hereda": TToken.HEREDA,
     "externo": TToken.EXTERNO,
+    "producir": TToken.PRODUCIR,
+    "generar": TToken.GENERAR,
 }
 
 NOMBRES_TOKEN: dict[TToken, str] = {
@@ -186,5 +190,7 @@ NOMBRES_TOKEN: dict[TToken, str] = {
     TToken.CLASE: "'clase'",
     TToken.HEREDA: "'hereda'",
     TToken.EXTERNO: "'externo'",
+    TToken.PRODUCIR: "'producir'",
+    TToken.GENERAR: "'generar'",
     TToken.FIN_DE_ARCHIVO: "fin del archivo",
 }

@@ -73,7 +73,7 @@ static const char *NOMBRES_NODO[] = {
     "DECLVAR", "DECLLISTA", "ASIGNA", "ASIGNALISTA",
     "ASIGINDICE", "BINARIO", "UNARIO", "LLAMADA", "INDICE", "LISTA",
     "RANGO", "DICT", "INTERPOLACION", "FUNCION", "PARAM",
-    "RETORNA", "ROMPER", "CONTINUAR", "LANZAR", "IMPORTAR", "CLASE",
+    "RETORNA", "PRODUCIR", "GENERAR", "ROMPER", "CONTINUAR", "LANZAR", "IMPORTAR", "CLASE",
     "SI", "MIENTRAS", "PARA", "ELEGIR", "CASO", "INTENTAR",
     "NUMERO", "CADENA", "BOOLEANO", "NULO", "VARIABLE",
 };
@@ -294,8 +294,12 @@ static void volcar_nodo(const JpNodo *nodo, FILE *salida, int nivel) {
             if (nodo->valor) volcar_nodo(nodo->valor, salida, nivel + 1);
             break;
         case N_RETORNA:
+        case N_PRODUCIR:
         case N_LANZAR:
             if (nodo->valor) volcar_nodo(nodo->valor, salida, nivel + 1);
+            break;
+        case N_GENERAR:
+            if (nodo->expresion) volcar_nodo(nodo->expresion, salida, nivel + 1);
             break;
         case N_SI:
             volcar_nodo(nodo->condicion, salida, nivel + 1);

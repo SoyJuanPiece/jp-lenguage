@@ -1,6 +1,7 @@
 # Estado de Fases — JP Lenguage
 
 ## Completadas
+- **F2** (v1.41): Generadores — `generar f(args)` + `producir`, consumo con `para ... en` y `siguiente(gen)`, en los tres motores (árbol, VM, motor C); bytecode `.jpb` v3 con flag `es_generador` ✅
 - **F0** (v1.35): Cimientos, medidor de cobertura ✅
 - **F1** (v1.36): Ergonomía diaria (comprensiones, rebanadas, enumerar, zip) ✅
 - **F3** (v1.37): FFI completo — tipos, dlopen, callbacks C API, CI libffi, 13 ejemplos ✅
@@ -12,7 +13,6 @@
 - **F7** (v2.1): SQLite via FFI ✅ — bignums y decimal pendientes
 
 ## Pendientes (actualizado)
-- **F2**: Generadores — sin sintaxis en el parser todavía (la versión anterior de este documento decía "frontend completo": era falso; el enum O_GENERADOR existe en jpvm.c pero no hay opcodes)
 - **F8** (v2.2): Rendimiento (AOT, GC generacional) — fib(35) sigue ~45x del C -O2, el límite de la puerta es 3x
 - **F9** (v3.0): Interfaz y 2D vía SDL/FFI (opcional)
 
@@ -21,6 +21,7 @@
 faltan (Rendimiento, Escritorio) requieren el trabajo de F8/F9 del plan.
 
 ## Lo que se puede hacer hoy
+- Generadores perezosos (`generar`/`producir`, `para v en gen`, `siguiente(gen)`)
 - Scripts, automatización, CLI tools, correo
 - Análisis de datos, estadística, matrices
 - Cálculo numérico (2.7x CPython)

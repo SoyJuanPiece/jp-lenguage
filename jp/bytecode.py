@@ -62,6 +62,8 @@ class Codigo(Enum):
     SALTAR_SI_NO_NULO = auto() # NO popea; salta si no es nulo (para '??' y '?.')
     LLAMAR = auto()         # operando=nargs; callee y args en pila
     RETORNAR = auto()       # Popea el valor y sale de la función
+    PRODUCIR = auto()       # Popea el valor y lo cede (solo en generadores)
+    GEN_CREAR = auto()      # operando=nargs; callee y args en pila -> GeneradorJP
 
     # Iteración (para x en ...) — estado en la pila, seguro en recursión
     ITERAR = auto()           # pop iterable -> empuja un IteradorJP
@@ -161,7 +163,7 @@ class Chunk:
     de tuplas ni busque atributos por instrucción.
     """
 
-    __slots__ = ("codigo", "constantes", "_c", "_o", "_l", "ops", "tipo_retorno_esperado", "nombre_funcion")
+    __slots__ = ("codigo", "constantes", "_c", "_o", "_l", "ops", "tipo_retorno_esperado", "nombre_funcion", "es_generador")
 
     def __init__(self) -> None:
         self.codigo: list[tuple[Codigo, object, int]] = []
@@ -173,6 +175,7 @@ class Chunk:
         # Tipos opcionales (v1.23): lo que la funcion debe devolver.
         self.tipo_retorno_esperado: str | None = None
         self.nombre_funcion: str = ""
+        self.es_generador: bool = False  # la función tiene 'producir'
 
     def preparar(self) -> None:
         """Aplana las columnas del bytecode (solo se llama antes de ejecutar)."""

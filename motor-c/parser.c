@@ -712,6 +712,19 @@ static JpNodo *unario(Parser *p) {
         n->operando = operando;
         return n;
     }
+    if (token->tipo == T_GENERAR) {
+        avanzar(p);
+        JpNodo *llamada = unario(p);
+        if (!llamada) return NULL;
+        if (llamada->tipo != N_LLAMADA) {
+            fallar(p, token->linea, token->columna, "tras 'generar' va una llamada: generar f(...)");
+            return NULL;
+        }
+        JpNodo *n = nodo(p, N_GENERAR, token->linea);
+        if (!n) return NULL;
+        n->expresion = llamada;
+        return n;
+    }
     return potencia(p);
 }
 
@@ -1175,9 +1188,9 @@ static JpNodo *sentencia_retorna(Parser *p) {
     return n;
 }
 
-static JpNodo *sentencia_cede(Parser *p) {
+static JpNodo *sentencia_producir(Parser *p) {
     JpToken *token = actual(p);
-    JpNodo *n = nodo(p, N_CEDE, token->linea);
+    JpNodo *n = nodo(p, N_PRODUCIR, token->linea);
     if (!n) return NULL;
     JpTokenType tipo = token->tipo;
     if (tipo != T_PUNTO_Y_COMA && tipo != T_LLAVE_DER && tipo != T_FIN_DE_ARCHIVO) {
@@ -1458,8 +1471,8 @@ static JpNodo *sentencia(Parser *p) {
         resultado = sentencia_fun(p);
     } else if (coincide(p, T_RETORNA)) {
         resultado = sentencia_retorna(p);
-    } else if (coincide(p, T_CEDE)) {
-        resultado = sentencia_cede(p);
+    } else if (coincide(p, T_PRODUCIR)) {
+        resultado = sentencia_producir(p);
     } else if (actual(p)->tipo == T_ROMPER) {
         JpToken *token = avanzar(p);
         resultado = nodo(p, N_ROMPER, token->linea);

@@ -1,0 +1,38 @@
+# Generadores (F2): 'generar f(...)' crea un generador y 'producir'
+#  cede valores uno a uno, sin calcular toda la lista entera.
+
+funcion cuadrados(n) {
+  variable i = 1
+  mientras i <= n {
+    producir i * i
+    i = i + 1
+  }
+}
+
+# Los generadores son perezosos: el cuerpo no corre hasta que alguien
+#  pide el primer valor, y se puede salir del "para" a mitad (romper).
+variable suma = 0
+para v en generar cuadrados(1000) {
+  si v > 100 { romper }
+  suma = suma + v
+}
+imprime("suma de cuadrados < 100: " + texto(suma))
+
+# siguiente(gen) pide un valor; al terminar devuelve nulo.
+variable g = generar cuadrados(4)
+imprime(siguiente(g))
+imprime(siguiente(g))
+imprime(siguiente(g))
+imprime(siguiente(g))
+imprime(siguiente(g))
+
+# Un generador puede consumir otro y llamar funciones.
+funcion duplica(x) { retorna x * 2 }
+funcion dobles(n) {
+  para v en generar cuadrados(n) {
+    producir duplica(v)
+  }
+}
+para v en generar dobles(3) {
+  imprime(v)
+}

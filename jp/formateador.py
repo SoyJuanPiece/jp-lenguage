@@ -31,6 +31,8 @@ from .arbol import (
     NodoIntentar,
     NodoInterpolacion,
     NodoLanzar,
+    NodoProducir,
+    NodoGenerar,
     NodoLista,
     NodoLlamada,
     NodoMientras,
@@ -181,6 +183,13 @@ class Formateador:
             self._linea(nivel, "continuar")
         elif tipo is NodoLanzar:
             self._linea(nivel, "lanzar " + self._expr(nodo.expresion, nivel))
+        elif tipo is NodoProducir:
+            texto = "producir"
+            if nodo.valor is not None:
+                texto += " " + self._expr(nodo.valor, nivel)
+            self._linea(nivel, texto)
+        elif tipo is NodoGenerar:
+            self._linea(nivel, "generar " + self._expr(nodo.llamada, nivel))
         elif tipo is NodoImportar:
             texto = f"importar {_cadena(nodo.ruta)}"
             if nodo.alias:
@@ -326,6 +335,8 @@ class Formateador:
             if nodo.operador == "no":
                 return f"no {operando}", _PREC["unario"]
             return f"-{operando}", _PREC["unario"]
+        if tipo is NodoGenerar:
+            return f"generar {self._expr(nodo.llamada, nivel, _PREC['unario'])}", _PREC["unario"]
         if tipo is NodoAsignacion:
             valor = self._expr(nodo.valor, nivel, _PREC["asignacion"])
             return f"{nodo.nombre} = {valor}", _PREC["asignacion"]

@@ -189,6 +189,29 @@ Se ejecuta **un solo** bloque: el primero que coincide (no hay `romper` que
 recordar) y, si ninguno coincide, el `sino`. Compara con la igualdad de JP
 (`1 == verdadero` es falso) y los valores se evalúan en orden, de arriba abajo.
 
+### Generadores — valores uno a uno (F2)
+
+```jp
+funcion cuadrados(n) {
+    variable i = 1
+    mientras i <= n {
+        producir i * i      # cede un valor y se suspende aquí
+        i = i + 1
+    }
+}
+
+variable g = generar cuadrados(3)   # crea el generador (no corre nada)
+para v en g { imprime(v) }          # 1, 4, 9 — perezoso, uno a uno
+
+siguiente(g)                        # también se consume a mano; nulo al terminar
+```
+
+`generar f(...)` crea un generador de una función que tiene `producir`. El
+cuerpo no corre hasta que alguien pide un valor (con `para ... en` o con
+`siguiente(gen)`), y un `romper` a mitad deja el resto sin calcular. Los
+erros del cuerpo salen en el `siguiente()` que los tocó, así que
+`intenta/atrapa` funciona alrededor.
+
 ### Intentar / atrapar — los errores se pueden manejar
 
 ```jp

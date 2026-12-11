@@ -40,9 +40,10 @@ enum {
     OP_ITER_NEXT_PAR = 59, OP_ITER_NEXT_PAR_CELDA = 60, OP_DESESTRUCTURAR = 61,
     OP_VERIFICAR_TIPO = 62, OP_VERIFICAR_ARG = 63, OP_VERIFICAR_RET = 64,
     OP_IMPORTAR = 65, OP_LANZAR = 66, OP_RELANZAR = 67,
+    OP_PRODUCIR = 68, OP_GEN_CREAR = 69,
 };
 
-#define VERSION_FORMATO 2
+#define VERSION_FORMATO 3
 
 /* ------------------------------------------------- conjunto de nombres */
 
@@ -114,6 +115,7 @@ typedef struct {
     int slots;
     unsigned char *celdas;
     int capacidad_celdas;
+    int es_generador;   /* la función contiene 'producir' */
 
     Upvalue *upvalues;
     int n_upvalues;
@@ -443,7 +445,8 @@ static void empujar_hijos(const JpNodo *nodo, const JpNodo ***pila, int *n, int 
             empujar(nodo->cuerpo, pila, n, capacidad);
             break;
         case N_PARAMETRO: empujar(nodo->valor, pila, n, capacidad); break;
-        case N_RETORNA: case N_CEDE: empujar(nodo->valor, pila, n, capacidad); break;
+        case N_RETORNA: case N_PRODUCIR: empujar(nodo->valor, pila, n, capacidad); break;
+        case N_GENERAR: empujar(nodo->expresion, pila, n, capacidad); break;
         case N_LANZAR: empujar(nodo->expresion, pila, n, capacidad); break;
         case N_SI:
             empujar(nodo->condicion, pila, n, capacidad);
@@ -471,6 +474,23 @@ static void empujar_hijos(const JpNodo *nodo, const JpNodo ***pila, int *n, int 
         default:
             break;
     }
+}
+
+/* ¿Hay un 'producir' en este cuerpo (sin entrar en funciones anidadas)? */
+static int contiene_producir(const JpNodo *raiz) {
+    if (!raiz) return 0;
+    const JpNodo **pila = NULL;
+    int n = 0, capacidad = 0;
+    empujar(raiz, &pila, &n, &capacidad);
+    int hay = 0;
+    while (n > 0 && !hay) {
+        const JpNodo *actual = pila[--n];
+        if (actual->tipo == N_PRODUCIR) hay = 1;
+        if (actual->tipo == N_FUNCION) continue;  /* el 'producir' anidado es suyo */
+        empujar_hijos(actual, &pila, &n, &capacidad);
+    }
+    free((void *)pila);
+    return hay;
 }
 
 typedef void (*Visitante)(const JpNodo *nodo, void *contexto);
@@ -600,8 +620,11 @@ static void nombres_usados(const JpNodo *nodo, Nombres *destino) {
             case N_FUNCION:
                 empujar(actual->cuerpo, &pila, &n, &capacidad);
                 break;
-            case N_RETORNA: case N_CEDE:
+            case N_RETORNA: case N_PRODUCIR:
                 empujar(actual->valor, &pila, &n, &capacidad);
+                break;
+            case N_GENERAR:
+                empujar(actual->expresion, &pila, &n, &capacidad);
                 break;
             default:
                 break;
@@ -1354,7 +1377,17 @@ static int compilar_sentencia(Compilador *c, const JpNodo *nodo) {
         case N_PARA:
             return compilar_para(c, nodo);
 
-        case N_CEDE:
+        case N_PRODUCIR:
+            /* 'producir expr' (o pelado): valor + OP_PRODUCIR. Sin verificar
+             * el tipo de retorno: un generador no lo tiene. */
+            if (nodo->valor) {
+                if (!compilar_expresion(c, nodo->valor)) return 0;
+            } else {
+                emitir(f, OP_NULO, linea);
+            }
+            emitir(f, OP_PRODUCIR, linea);
+            return !c->fallo;
+
         case N_RETORNA:
             if (nodo->valor) {
                 if (!compilar_expresion(c, nodo->valor)) return 0;
@@ -1612,6 +1645,22 @@ static int compilar_expresion(Compilador *c, const JpNodo *nodo) {
             }
             return !c->fallo;
 
+        case N_GENERAR: {
+            /* igual que una llamada, pero termina en OP_GEN_CREAR: deja un
+             * generador sin ejecutar el cuerpo */
+            const JpNodo *llamada = nodo->expresion;
+            if (llamada->seguro) {
+                fallar(c, linea, "'generar' no admite llamadas seguras '?.'");
+                return 0;
+            }
+            if (!compilar_expresion(c, llamada->callee)) return 0;
+            for (int i = 0; i < llamada->hijos.n; i++) {
+                if (!compilar_expresion(c, llamada->hijos.datos[i])) return 0;
+            }
+            emitir_i(f, OP_GEN_CREAR, llamada->hijos.n, linea);
+            return !c->fallo;
+        }
+
         case N_LLAMADA: {
             if (nodo->seguro) {
                 if (!compilar_expresion(c, nodo->callee)) return 0;
@@ -1733,6 +1782,7 @@ static int compilar_funcion(Compilador *c, const JpNodo *nodo, int *indice_salid
     nombres_liberar(&capturadas);
     if (!funcion) return 0;
     funcion->modulo = c->modulo_actual;
+    funcion->es_generador = contiene_producir(nodo->cuerpo);
     for (int i = 0; i < nodo->params.n; i++) declarar(funcion, nodo->params.datos[i]->nombre);
 
     if (c->n_funciones >= c->capacidad_funciones) {
@@ -1917,6 +1967,10 @@ static int empaquetar(Compilador *c, JpBlob *salida) {
         for (int slot = 0; slot < funcion->slots; slot++) {
             unsigned char celda = funcion->celdas ? funcion->celdas[slot] : 0;
             bolsa_bytes(&b, &celda, 1);
+        }
+        {
+            unsigned char gen = funcion->es_generador ? 1 : 0;
+            bolsa_bytes(&b, &gen, 1);
         }
         bolsa_u32(&b, (unsigned)funcion->n_upvalues);
         for (int j = 0; j < funcion->n_upvalues; j++) {

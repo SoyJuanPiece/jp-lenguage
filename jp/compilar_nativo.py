@@ -23,6 +23,8 @@ from __future__ import annotations
 import os
 import struct
 
+from .compilador import _contiene_producir
+
 from .arbol import (
     Nodo,
     NodoAsignacion,
@@ -53,6 +55,8 @@ from .arbol import (
     NodoPrograma,
     NodoRango,
     NodoRetorna,
+    NodoProducir,
+    NodoGenerar,
     NodoRomper,
     NodoContinuar,
     NodoSi,
@@ -129,8 +133,10 @@ OP_VERIFICAR_TIPO = 62           # cadena tipo, cadena nombre: el tope debe cump
 OP_VERIFICAR_ARG = 63            # u32 slot, cadena tipo, cadena nombre: el parámetro debe cumplirlo
 OP_VERIFICAR_RET = 64            # cadena tipo: el tope (lo devuelto) debe cumplirlo
 OP_IMPORTAR = 65                 # u32 módulo: lo ejecuta una vez y deja su diccionario
-OP_LANZAR = 66                   # lanza un error con el texto del valor
-OP_RELANZAR = 67                 # vuelve a lanzar el error guardado (tras un 'finalmente')
+OP_LANZAR = 66                 # lanza un error con el texto del valor
+OP_RELANZAR = 67               # vuelve a lanzar el error guardado (tras un 'finalmente')
+OP_PRODUCIR = 68               # popea el valor y lo cede (solo en generadores)
+OP_GEN_CREAR = 69              # u32 argc: callee y args en pila -> generador
 
 NOMBRES_OP = {
     OP_CONST_I: "CONST_I", OP_CONST_D: "CONST_D", OP_CONST_S: "CONST_S",
@@ -158,10 +164,11 @@ NOMBRES_OP = {
     OP_ITER_NEXT_PAR_CELDA: "ITER_NEXT_PAR_CELDA", OP_DESESTRUCTURAR: "DESESTRUCTURAR", OP_VERIFICAR_TIPO: "VERIFICAR_TIPO",
     OP_VERIFICAR_ARG: "VERIFICAR_ARG", OP_VERIFICAR_RET: "VERIFICAR_RET",
     OP_IMPORTAR: "IMPORTAR", OP_LANZAR: "LANZAR", OP_RELANZAR: "RELANZAR",
+    OP_PRODUCIR: "PRODUCIR", OP_GEN_CREAR: "GEN_CREAR",
 }
 
 MAGIA = b"JPB1"
-VERSION_FORMATO = 2
+VERSION_FORMATO = 3
 
 
 # Métodos que el motor en C todavía no implementa (se rechazan al compilar para
@@ -199,7 +206,7 @@ def _nativas_del_motor_c() -> frozenset[str]:
         "sumar_matrices", "restar_matrices", "multiplicar_matrices", "escalar_matriz",
         "matriz_vector", "sumar_vectores", "restar_vectores", "multiplicar_vectores",
         "matriz_aplicar", "tamano_archivo", "techo", "terminar_con", "texto",
-        "tiene", "tipo", "unir", "valores",
+        "tiene", "tipo", "unir", "valores", "siguiente",
     })
 
 
@@ -395,6 +402,7 @@ class _Funcion:
         self.lineas: list[tuple[int, int]] = []   # (pc, línea)
         self.slots = 0
         self.es_celda: list[bool] = []
+        self.es_generador = False
         self.upvalues: list[tuple[bool, int]] = []  # (es_local, índice)
         self.const_i: list[int] = []
         self.const_d: list[float] = []
@@ -694,6 +702,17 @@ class CompiladorNativo:
                 actual.emitir(OP_RETORNAR, linea=linea)
             else:
                 actual.emitir(OP_RETORNAR_NULO, linea=linea)
+
+        elif tipo is NodoProducir:
+            if len(self.pila) <= 1:
+                raise NoSoportadoNativo(
+                    "'producir' solo va dentro de una función generadora", linea
+                )
+            if nodo.valor is not None:
+                self._expresion(nodo.valor)
+            else:
+                actual.emitir(OP_NULO, linea=linea)
+            actual.emitir(OP_PRODUCIR, linea=linea)
 
         elif tipo is NodoRomper:
             if not self.iteradores:
@@ -1029,6 +1048,7 @@ class CompiladorNativo:
         tipos += [None] * (len(nodo.parametros) - len(tipos))
         funcion = _Funcion(nodo.nombre or "<anónima>", len(nodo.parametros), capturadas)
         funcion.modulo = self._modulo_actual
+        funcion.es_generador = _contiene_producir(nodo.cuerpo)
         for parametro in nodo.parametros:
             funcion.declarar(parametro)
         self.funciones.append(funcion)
@@ -1189,6 +1209,14 @@ class CompiladorNativo:
                 actual.emitir(OP_NO, linea=linea)
             else:
                 raise NoSoportadoNativo(f"operador unario desconocido: {nodo.operador}", linea)
+
+        elif tipo is NodoGenerar:
+            if nodo.llamada.seguro:
+                raise NoSoportadoNativo("'generar' no admite llamadas seguras '?.'", linea)
+            self._expresion(nodo.llamada.callee)
+            for argumento in nodo.llamada.argumentos:
+                self._expresion(argumento)
+            actual.emitir(OP_GEN_CREAR, len(nodo.llamada.argumentos), linea=linea)
 
         elif tipo is NodoLlamada:
             if nodo.seguro:
@@ -1383,6 +1411,7 @@ class CompiladorNativo:
             salida += struct.pack("<IIII", cadenas[funcion.nombre], funcion.aridad,
                                   funcion.modulo, funcion.slots)
             salida += bytes(1 if celda else 0 for celda in funcion.es_celda)
+            salida += bytes([1 if funcion.es_generador else 0])
             salida += struct.pack("<I", len(funcion.upvalues))
             for es_local, indice in funcion.upvalues:
                 salida += struct.pack("<BI", 1 if es_local else 0, indice)
@@ -1465,6 +1494,11 @@ def desensamblar_blob(blob: bytes) -> str:
             pos += 12
         flags = blob[pos:pos + slots]
         pos += slots
+        if version >= 3:
+            es_generador = blob[pos]
+            pos += 1
+        else:
+            es_generador = 0
         (n_up, ) = struct.unpack_from("<I", blob, pos)
         pos += 4
         ups = []
@@ -1485,6 +1519,8 @@ def desensamblar_blob(blob: bytes) -> str:
         (n_lineas,) = struct.unpack_from("<I", blob, pos)
         pos += 4 + 8 * n_lineas
         celda_txt = "".join("C" if f else "-" for f in flags)
+        if version >= 3:
+            celda_txt += "G" if es_generador else "-"
         lineas_salida.append(
             f"\nfunción #{indice_fun} '{cadenas[nombre_idx]}' aridad={aridad} "
             f"slots={slots} [{celda_txt}] upvalues=[{', '.join(ups)}]"

@@ -1,5 +1,34 @@
 # Cambios de JP
 
+## 1.41.0 — Generadores: `generar` / `producir` (F2) (2026-12-11)
+
+Abre **F2** de [`docs/roadmap-cobertura.md`](docs/roadmap-cobertura.md): valores
+uno a uno, perezosos, en los tres motores (árbol, VM, motor C).
+
+- `producir expr` (o `producir` pelado): cede un valor y suspende la función.
+- `generar f(args)`: crea el generador sin ejecutar el cuerpo; llamar la
+  función generadora a pelo da un error con pista.
+- Consumo: `para v en gen` (compatible con `romper`, y con `para i, v en`)
+  y la nativa `siguiente(gen)` (devuelve `nulo` al terminar).
+- Los errores del cuerpo salen en el `siguiente()` que los tocó; los
+  `intenta/atrapa` DENTRO del generador se preservan entre reanudaciones.
+- Bytecode: opcodes `PRODUCIR` (68) y `GEN_CREAR` (69); el formato `.jpb`
+  sube a **v3** (flag `es_generador` por función). Paridad de frontend
+  verificada: mismo AST y mismo bytecode byte a byte con el ejemplo nuevo
+  (`ejemplos/generadores.jp`).
+- Motor C: `Generador` con pila propia; suspender/reanudar usa el mismo
+  sobre que `llamar_valor`; el GC marca el estado del generador.
+- Motores Python: `GeneradorJP` (hilo + colas) compartido por árbol y VM;
+  la caché de ops de la VM pasa a ser por máquina (necesario para que un
+  generador llame a funciones normales).
+- `ejemplos/generadores.jp`, `tests/test_generadores.py` (los tres motores
+  con la misma salida).
+
+## 1.40.0 — Concurrencia y red completa (F5/F4) (2026-12-10)
+
+- `tarea()`/`esperar()`/`crear_canal()` con VMs hijas por hilo; `servir()` y
+  `correo()`; paquetes con versión y `jp.lock`.
+
 ## 1.38.0 — API C embebible y `libjp` (avance Fase 1 del plan políglota) (2026-12-04)
 
 - API pública C en `include/jp.h`: `JP_VM`, `JP_Value`, handles, errores,

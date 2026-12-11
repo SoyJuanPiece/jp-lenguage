@@ -46,11 +46,14 @@ from .arbol import (
     NodoRomper,
     NodoContinuar,
     NodoRetorna,
+    NodoProducir,
+    NodoGenerar,
     NodoSi,
     NodoUnario,
     NodoVariable,
 )
 from .errores import ErrorEjecucion, ErrorJP, SalidaPrograma
+from .generadores import GeneradorJP
 
 
 # ----------------- Métodos de valor ("texto".mayusculas(), [1, 2].agregar(3), ...) -----------------
@@ -444,6 +447,8 @@ class Interprete:
         # Nombres globales instalados por el JIT (jp.nativo): la declaración
         # JP no los pisa para que la versión nativa siga viva.
         self.resguardadas: set[str] = set()
+        # Gancho de 'producir': solo lo trae el hilo de un generador.
+        self._gen_ceder = None
         # Despachos por tipo: un dict.get(type(nodo)) es más rápido que una
         # cadena larga de isinstance en el camino caliente del intérprete.
         self._ejecutores = {
@@ -464,6 +469,7 @@ class Interprete:
             NodoRetorna: self._ej_retorna,
             NodoRomper: self._ej_romper,
             NodoContinuar: self._ej_continuar,
+            NodoProducir: self._ej_producir,
         }
         self._evaluadores = {
             NodoNumero: self._ev_literal,
@@ -483,6 +489,7 @@ class Interprete:
             NodoLlamada: self._ev_llamada,
             NodoAsignacionLista: self._ev_asignacion_lista,
             NodoFuncion: self._ev_funcion,  # función anónima usada como valor
+            NodoGenerar: self._ev_generar,
         }
 
     # ---------- API pública ----------
@@ -726,6 +733,8 @@ class Interprete:
         elif isinstance(iterable, (int, float)):
             # para i en 5 { ... }  ->  1..5
             elementos = list(range(1, int(iterable) + 1))
+        elif isinstance(iterable, GeneradorJP):
+            elementos = iterable  # perezoso: se consume con el protocolo de iteración
         else:
             raise ErrorEjecucion(
                 f"'para ... en' espera una lista, cadena, diccionario o número, no {jp_a_texto(iterable)!r}", nodo.linea
@@ -757,6 +766,76 @@ class Interprete:
                 break
             except _Continuar:
                 continue
+
+    def _ej_producir(self, nodo: NodoProducir, entorno: Entorno) -> None:
+        ceder = self._gen_ceder
+        if ceder is None:
+            raise ErrorEjecucion(
+                "'producir' solo va dentro de una función generadora "
+                "(se crea con 'generar f(...)')",
+                nodo.linea,
+            )
+        valor = self._evaluar(nodo.valor, entorno) if nodo.valor is not None else None
+        ceder(valor)
+
+    def _ev_generar(self, nodo: NodoGenerar, entorno: Entorno) -> object:
+        from .compilador import _contiene_producir
+
+        llamada = nodo.llamada
+        callee = self._evaluar(llamada.callee, entorno)
+        if not isinstance(callee, FuncionJP):
+            raise ErrorEjecucion(
+                "'generar' espera una función con 'producir', no "
+                f"{jp_a_texto(callee)!r}",
+                nodo.linea,
+            )
+        declaracion = callee.declaracion
+        if not _contiene_producir(declaracion.cuerpo):
+            raise ErrorEjecucion(
+                f"la función '{declaracion.nombre or '<anónima>'}' no tiene 'producir': "
+                "no se puede usar con 'generar'",
+                nodo.linea,
+            )
+        argumentos = [self._evaluar(a, entorno) for a in llamada.argumentos]
+        # Los argumentos (y sus defectos) se ligan aquí, en el hilo del
+        # llamador; el cuerpo corre en el hilo del generador.
+        defectos = declaracion.defectos or [None] * len(declaracion.parametros)
+        obligatorios = sum(1 for d in defectos if d is None)
+        if not obligatorios <= len(argumentos) <= len(declaracion.parametros):
+            raise ErrorEjecucion(
+                f"la función '{declaracion.nombre or '<anónima>'}' espera "
+                f"{obligatorios} a {len(declaracion.parametros)} argumento(s), "
+                f"recibió {len(argumentos)}",
+                nodo.linea,
+            )
+        entorno_local = Entorno(padre=callee.cierre)
+        for indice, nombre in enumerate(declaracion.parametros):
+            if indice < len(argumentos):
+                entorno_local.definir(nombre, argumentos[indice])
+            else:
+                entorno_local.definir(
+                    nombre, self._evaluar(defectos[indice], entorno_local)
+                )
+        tipos = declaracion.tipos or []
+        for indice, nombre in enumerate(declaracion.parametros):
+            if indice < len(tipos) and tipos[indice] is not None:
+                if not cumple_tipo(entorno_local.obtener(nombre), tipos[indice]):
+                    raise ErrorEjecucion(
+                        f"el parámetro '{nombre}' de '{declaracion.nombre or '<anónima>'}' "
+                        f"no cumple el tipo '{tipos[indice]}'",
+                        nodo.linea,
+                    )
+
+        def correr(ceder):
+            sub = Interprete()
+            sub._gen_ceder = ceder
+            sub.directorio_base = self.directorio_base
+            try:
+                sub._ejecutar_bloque(declaracion.cuerpo.sentencias, entorno_local)
+            except Retornar:
+                pass  # 'retorna' dentro del generador: solo termina
+
+        return GeneradorJP(correr, nodo.linea)
 
     # ---------- expresiones ----------
 
@@ -1184,6 +1263,12 @@ def _instalar_nativas(entorno: Entorno, invocar=None) -> None:
         if isinstance(valor, bool) or not isinstance(valor, (int, float)):
             raise ErrorEjecucion(f"{nombre}() espera un número, no {jp_a_texto(valor)!r}")
         return valor
+
+    def _n_siguiente(gen: object) -> object:
+        """siguiente(gen): el valor cedido, o nulo si el generador terminó."""
+        from .generadores import siguiente_generador
+
+        return siguiente_generador(gen)
 
     def _secuencia(valor: object, nombre: str) -> list:
         """Lo mismo que acepta 'para ... en': lista, texto, diccionario o número."""
@@ -1813,6 +1898,8 @@ def _instalar_nativas(entorno: Entorno, invocar=None) -> None:
         "valores": FuncionNativa("valores", valores, aridad=1),
         "elementos": FuncionNativa("elementos", elementos, aridad=1),
         "tipo": FuncionNativa("tipo", tipo, aridad=1),
+        # generadores
+        "siguiente": FuncionNativa("siguiente", _n_siguiente, aridad=1),
     }
     for nombre, funcion in nativas.items():
         entorno.definir(nombre, funcion)

@@ -238,6 +238,7 @@ typedef struct {
     Lista *lista;
     uint32_t indice;
     Dicto *dicto;      /* si el iterable era un dict, para (clave, valor) */
+    struct Generador *gen; /* si el iterable es un generador (perezoso) */
 } Iter;
 
 /* Nativa ligada a un receptor: "hola".mayusculas  (sin llamar todavía). */
@@ -271,13 +272,43 @@ typedef struct {
     void *direccion;
 } Puntero;
 
-/* Generador: función suspendida que produce valores uno a uno. */
+/* Generador: función suspendida que produce valores uno a uno.
+ * Se crea con 'generar f(args)' (OP_GEN_CREAR) y corre al reanudarlo con
+ * 'siguiente(g)' o con 'para v en g'. Al suspender (OP_PRODUCIR) copia sus
+ * slots y operandos a su propio buffer: la pila global es del llamador. */
+#define GEN_PILA_MAX 1024
+#define GEN_MANEJAS_MAX 16
+/* Un 'intenta' del generador, guardado mientras está suspendida: marco y sp
+ * relativos a su propio marco base (la región se reinstala entera). */
 typedef struct {
+    int32_t diff_marco;   /* m->marco - marco del generador */
+    uint32_t offset_sp;   /* m->sp - base del marco del generador */
+    uint32_t pc;
+} ManejaGen;
+
+typedef struct Marco {
+    Funcion *funcion;
+    Valor *base;      /* primer local */
+    uint32_t *ip;
+    Obj **upvalues;
+    uint32_t n_upvalues;
+    uint32_t n_manejadores;  /* 'intenta' activos al entrar al marco */
+    uint32_t n_args;         /* argumentos pasados (sin rellenar defectos) */
+} Marco;
+
+typedef struct Generador {
     Obj cabecera;
     Funcion *funcion;       /* función generadora */
-    uint32_t *ip_guardado;  /* IP donde se suspendió */
-    Valor *base_guardado;   /* base de locals guardada */
-    int estado;             /* 0=suspendido, 1=ejecutando, 2=terminado */
+    Cierre *cierre;         /* sus upvalues */
+    uint32_t *ip_guardado;  /* IP donde se suspendió (NULL si no ha arrancado) */
+    Marco marco_guardado;   /* su marco base al suspender (copia) */
+    Valor pila[GEN_PILA_MAX]; /* slots + operandos al suspender (o los args) */
+    uint32_t n_pila;
+    uint32_t n_args;        /* argumentos de 'generar f(...)' */
+    int estado;             /* 0=suspendido, 1=corriendo, 2=terminado, 3=nuevo */
+    int tiene_valor;        /* 1 = la reanudación cedió un valor */
+    ManejaGen manejadores[GEN_MANEJAS_MAX]; /* 'intenta' activos al suspender */
+    uint32_t n_manejadores_guardados;
     Valor ultimo_valor;     /* último valor cedido */
     JP_VM *vm;
 } Generador;
@@ -313,16 +344,6 @@ typedef struct {
     Cierre *cierre;
     Valor receptor;
 } Metodo;
-
-typedef struct {
-    Funcion *funcion;
-    Valor *base;      /* primer local */
-    uint32_t *ip;
-    Obj **upvalues;
-    uint32_t n_upvalues;
-    uint32_t n_manejadores;  /* 'intenta' activos al entrar al marco */
-    uint32_t n_args;         /* argumentos pasados (sin rellenar defectos) */
-} Marco;
 
 /* Un 'intenta' activo: a dónde volver si algo falla dentro. */
 typedef struct {
@@ -394,6 +415,7 @@ struct JP_VM {
     uint32_t n_manejadores;
     uint32_t pc_inicio;    /* pc desde el que (re)arranca el bucle tras atrapar */
     Valor ultimo_valor;
+    Generador *gen_actual; /* el generador que corre OP_PRODUCIR ahora */
     Lista *iter_nulo;
     /* cadenas del programa (no son basura) */
     Texto **cadenas;
@@ -960,9 +982,17 @@ static void marcar_objeto(Obj *obj) {
             marcar(((Celda *)obj)->valor);
             break;
         case O_ITER:
-            marcar_objeto((Obj *)((Iter *)obj)->lista);
+            if (((Iter *)obj)->lista) marcar_objeto((Obj *)((Iter *)obj)->lista);
             if (((Iter *)obj)->dicto) marcar_objeto((Obj *)((Iter *)obj)->dicto);
+            if (((Iter *)obj)->gen) marcar_objeto((Obj *)((Iter *)obj)->gen);
             break;
+        case O_GENERADOR: {
+            Generador *g = (Generador *)obj;
+            if (g->cierre) marcar_objeto((Obj *)g->cierre);
+            marcar(g->ultimo_valor);
+            for (uint32_t i = 0; i < g->n_pila; i++) marcar(g->pila[i]);
+            break;
+        }
         case O_DICTO: {
             Dicto *d = (Dicto *)obj;
             for (uint32_t i = 0; i < d->largo; i++) {
@@ -3570,7 +3600,7 @@ static JP_Status preparar_programa(uint8_t *blob, size_t largo) {
     uint32_t n_cadenas = leer_u32(blob + pos); pos += 4;
     uint32_t n_globales = leer_u32(blob + pos); pos += 4;
     pos += 4;
-    if (version != 1 && version != 2) {
+    if (version != 1 && version != 2 && version != 3) {
         snprintf(vm->error, sizeof(vm->error), "versión de bytecode no soportada: %u", version);
         vm->linea_error = 0; vm->error_activo = 1; vm->ultimo_status = JP_ERROR_UNSUPPORTED;
         return JP_ERROR_UNSUPPORTED;
@@ -3608,6 +3638,8 @@ static JP_Status preparar_programa(uint8_t *blob, size_t largo) {
         f->n_slots = leer_u32(blob + pos); pos += 4;
         f->flags_celda = memoria(f->n_slots ? f->n_slots : 1);
         memcpy(f->flags_celda, blob + pos, f->n_slots); pos += f->n_slots;
+        f->es_generador = version >= 3 ? blob[pos] : 0;
+        if (version >= 3) pos += 1;
         f->n_upvalues = leer_u32(blob + pos); pos += 4;
         f->upvalues = memoria(sizeof(DescUpvalue) * (f->n_upvalues ? f->n_upvalues : 1));
         for (uint32_t u = 0; u < f->n_upvalues; u++) {
@@ -3910,6 +3942,9 @@ static Valor llamar_valor(Valor callee, int argc, Valor *args) {
     }
     Cierre *cierre = (Cierre *)callee.v.obj;
     Funcion *f = cierre->funcion;
+    if (f->es_generador)
+        error_en(0, "la función '%s' es un generador: usa 'generar %s(...)' para crearlo",
+                 f->nombre->datos, f->nombre->datos);
     int con_defectos = f->codigo[0] == 57 /* DEFECTOS */;
     if ((uint32_t)argc > f->aridad || (!con_defectos && f->aridad != (uint32_t)argc))
         error_en(0, "la función '%s' espera %u argumento(s), recibió %d",
@@ -3970,6 +4005,127 @@ static Valor llamar_valor(Valor callee, int argc, Valor *args) {
     Valor resultado = vm->ultimo_valor;
     vm->sp = guardado;
     return resultado;
+}
+
+/* Reanuda un generador. Devuelve 1 si cedió un valor (queda en
+ * g->ultimo_valor) y 0 si terminó. Mismo sobre que llamar_valor: guarda el
+ * estado del llamador, instala el marco del generador encima y corre el
+ * bucle hasta un OP_PRODUCIR (suspender) o un retorno al piso (terminar). */
+static int gen_reanudar(Generador *g) {
+    if (g->estado == 2) return 0;
+    if (g->estado == 1)
+        error_en(0, "el generador ya está corriendo: no puede reanudarse desde dentro");
+    Valor *sp_externo = vm->sp;
+    Marco *marco_externo = vm->marco;
+    uint32_t nm_externo = vm->n_manejadores;
+    uint32_t niveles_externo = vm->n_niveles;
+    Marco *piso_externo = vm->piso_marco;
+    uint32_t pc_externo = vm->pc_inicio;
+    Generador *gen_externo = vm->gen_actual;
+    Funcion *f = g->funcion;
+
+    if (vm->marco - vm->marcos >= MARCOS_MAX - 1)
+        error_en(0, "desbordamiento de pila (¿recursión infinita?)");
+    Valor *nueva_base = sp_externo;
+    uint32_t copiados;
+    if (g->estado == 3) {
+        /* primer arranque: los args son los primeros locales, el resto
+         * de slots con centinela/nulo (el prólogo DEFECTOS los llena) */
+        copiados = g->n_args;
+        for (uint32_t i = copiados; i < f->n_slots; i++)
+            g->pila[i] = i < f->aridad ? de_centinela() : de_nulo();
+        copiados = f->n_slots;
+    } else {
+        copiados = g->n_pila;
+    }
+    memcpy(nueva_base, g->pila, sizeof(Valor) * copiados);
+    vm->sp = nueva_base + copiados;
+    vm->marco = marco_externo + 1;
+    if (g->estado != 3) *vm->marco = g->marco_guardado;
+    vm->marco->funcion = f;
+    vm->marco->base = nueva_base;
+    vm->marco->upvalues = g->cierre->upvalues;
+    vm->marco->n_upvalues = g->cierre->n_upvalues;
+    vm->marco->n_manejadores = nm_externo;
+    vm->marco->n_args = g->n_args;
+    vm->marco->ip = g->ip_guardado ? g->ip_guardado : f->codigo;
+    vm->piso_marco = marco_externo;
+    /* restaurar los 'intenta' que el generador dejó abiertos al suspender */
+    if (g->estado != 3 && g->n_manejadores_guardados) {
+        if (nm_externo + g->n_manejadores_guardados > 64)
+            error_en(0, "demasiados manejadores");
+        for (uint32_t i = 0; i < g->n_manejadores_guardados; i++) {
+            Maneja *m = &vm->manejadores[nm_externo + i];
+            m->marco = vm->marco + g->manejadores[i].diff_marco;
+            m->sp = nueva_base + g->manejadores[i].offset_sp;
+            m->pc = g->manejadores[i].pc;
+        }
+        vm->n_manejadores = nm_externo + g->n_manejadores_guardados;
+    }
+    vm->gen_actual = g;
+    g->estado = 1;
+
+    uint32_t nivel = vm->n_niveles;
+    if (nivel >= 256) error_en(0, "demasiadas llamadas anidadas desde nativas");
+    vm->niveles[nivel].piso = marco_externo;
+    vm->n_niveles = nivel + 1;
+    vm->pc_inicio = g->ip_guardado ? (uint32_t)(g->ip_guardado - f->codigo) : 0;
+    (void)pc_externo;
+    for (;;) {
+        if (setjmp(vm->niveles[nivel].salto) != 0) {
+            vm->n_niveles = nivel;
+            if (vm->n_manejadores == 0 ||
+                vm->manejadores[vm->n_manejadores - 1].marco <= vm->niveles[nivel].piso) {
+                /* error sin 'intenta' dentro del generador: termina y
+                 * se propaga al llamador */
+                g->estado = 2;
+                g->ip_guardado = NULL;
+                vm->sp = sp_externo;
+                vm->marco = marco_externo;
+                vm->piso_marco = piso_externo;
+                vm->n_manejadores = nm_externo;
+                vm->n_niveles = niveles_externo;
+                vm->gen_actual = gen_externo;
+                if (vm->n_niveles > 0)
+                    longjmp(vm->niveles[vm->n_niveles - 1].salto, 1);
+                jp_saltar_error(vm);
+            }
+            Maneja *m = &vm->manejadores[vm->n_manejadores - 1];
+            vm->n_manejadores -= 1;
+            vm->marco = m->marco;
+            vm->sp = m->sp;
+            vm->pc_inicio = m->pc;
+            vm->piso_marco = vm->niveles[nivel].piso;
+            vm->n_niveles = nivel + 1;
+            vm->error_activo = 0;   /* el 'intenta' lo atrapó */
+            continue;
+        }
+        bucle(vm->pc_inicio);
+        break;
+    }
+    vm->n_niveles = niveles_externo;
+    vm->piso_marco = piso_externo;
+    vm->n_manejadores = nm_externo;
+    vm->marco = marco_externo;
+    vm->sp = sp_externo;
+    vm->gen_actual = gen_externo;
+    if (g->tiene_valor) {
+        g->tiene_valor = 0;
+        return 1;
+    }
+    g->estado = 2;
+    g->ip_guardado = NULL;
+    return 0;
+}
+
+static Valor nativa_siguiente(VM *v, int argc, Valor *args) {
+    (void)v; (void)argc;
+    Valor gv = args[0];
+    if (gv.etiqueta != T_OBJ || gv.v.obj->tipo != O_GENERADOR)
+        error_en(0, "siguiente() espera un generador (crea uno con 'generar f(...)')");
+    Generador *gen = (Generador *)gv.v.obj;
+    if (!gen_reanudar(gen)) return de_nulo();
+    return gen->ultimo_valor;
 }
 
 /* raiz[0] = secuencia copiada · raiz[1] = resultado · raiz[2] = temporal */
@@ -4107,6 +4263,7 @@ static void bucle_interno(uint32_t pc_inicio) {   /* el bucle real; el envoltori
         &&L_SALTAR_SI_HAY_VALOR, &&L_ITER_NEXT_PAR, &&L_ITER_NEXT_PAR_CELDA,
         &&L_DESESTRUCTURAR, &&L_VERIFICAR_TIPO, &&L_VERIFICAR_ARG, &&L_VERIFICAR_RET,
         &&L_IMPORTAR, &&L_LANZAR, &&L_RELANZAR,
+        &&L_PRODUCIR, &&L_GEN_CREAR,
     };
 
     #define PUSH(v) (*vm->sp++ = (v))
@@ -4454,6 +4611,12 @@ L_LLAMAR: {
     }
     Cierre *cierre = (Cierre *)obj;
     Funcion *f = cierre->funcion;
+    if (f->es_generador) {
+        ACTUALIZAR_IP();
+        error_en((int)linea_de((uint32_t)(ip - marco->funcion->codigo) - 1),
+                 "la función '%s' es un generador: usa 'generar %s(...)' para crearlo",
+                 f->nombre->datos, f->nombre->datos);
+    }
     int con_defectos = f->codigo[0] == 57 /* DEFECTOS */;
     if (argc > f->aridad || (!con_defectos && argc != f->aridad)) {
         ACTUALIZAR_IP();
@@ -4792,6 +4955,7 @@ L_ITER_INIT: {
     Valor iterable = POP();
     Lista *l = NULL;
     Dicto *dicto_origen = NULL;
+    Generador *gen_iter = NULL;
     if (iterable.etiqueta == T_OBJ && iterable.v.obj->tipo == O_LISTA) {
         l = (Lista *)iterable.v.obj;
     } else if (iterable.etiqueta == T_OBJ && iterable.v.obj->tipo == O_TEXTO) {
@@ -4816,6 +4980,9 @@ L_ITER_INIT: {
         int64_t n = (int64_t)iterable.v.decimal;
         l = nueva_lista(n > 0 ? (uint32_t)n : 1);
         for (int64_t i = 1; i <= n; i++) lista_agregar(l, de_entero(i));
+    } else if (iterable.etiqueta == T_OBJ && iterable.v.obj->tipo == O_GENERADOR) {
+        /* perezoso: cada ITER_NEXT reanuda el generador */
+        gen_iter = (Generador *)iterable.v.obj;
     } else {
         char texto[256];
         texto_de(iterable, texto, sizeof(texto));
@@ -4826,6 +4993,7 @@ L_ITER_INIT: {
     it->lista = l;
     it->indice = 0;
     it->dicto = dicto_origen;
+    it->gen = gen_iter;
     base[slot] = de_objeto((Obj *)it);
     SIGUIENTE();
 }
@@ -4834,6 +5002,14 @@ L_ITER_NEXT: {
     uint32_t slot_var = LEER_U32();
     int32_t relativo = LEER_I32();
     Iter *it = (Iter *)base[slot_iter].v.obj;
+    if (it->gen) {
+        if (!gen_reanudar(it->gen)) {
+            ip = ip + relativo;
+            SIGUIENTE();
+        }
+        base[slot_var] = it->gen->ultimo_valor;
+        SIGUIENTE();
+    }
     if (it->indice >= it->lista->largo) {
         ip = ip + relativo;
         SIGUIENTE();
@@ -4846,6 +5022,14 @@ L_ITER_NEXT_CELDA: {
     uint32_t slot_var = LEER_U32();
     int32_t relativo = LEER_I32();
     Iter *it = (Iter *)base[slot_iter].v.obj;
+    if (it->gen) {
+        if (!gen_reanudar(it->gen)) {
+            ip = ip + relativo;
+            SIGUIENTE();
+        }
+        base[slot_var] = de_objeto((Obj *)nueva_celda(it->gen->ultimo_valor));
+        SIGUIENTE();
+    }
     if (it->indice >= it->lista->largo) {
         ip = ip + relativo;
         SIGUIENTE();
@@ -4860,6 +5044,15 @@ L_ITER_NEXT_PAR: {
     uint32_t slot_b = LEER_U32();
     int32_t relativo = LEER_I32();
     Iter *it = (Iter *)base[slot_iter].v.obj;
+    if (it->gen) {
+        if (!gen_reanudar(it->gen)) {
+            ip = ip + relativo;
+            SIGUIENTE();
+        }
+        base[slot_a] = de_entero((int64_t)it->indice++);
+        base[slot_b] = it->gen->ultimo_valor;
+        SIGUIENTE();
+    }
     if (it->indice >= it->lista->largo) {
         ip = ip + relativo;
         SIGUIENTE();
@@ -4883,6 +5076,17 @@ L_ITER_NEXT_PAR_CELDA: {
     uint32_t mascara = LEER_U32();
     int32_t relativo = LEER_I32();
     Iter *it = (Iter *)base[slot_iter].v.obj;
+    if (it->gen) {
+        if (!gen_reanudar(it->gen)) {
+            ip = ip + relativo;
+            SIGUIENTE();
+        }
+        base[slot_a] = de_entero((int64_t)it->indice++);
+        base[slot_b] = it->gen->ultimo_valor;
+        if (mascara & 1) base[slot_a] = de_objeto((Obj *)nueva_celda(base[slot_a]));
+        if (mascara & 2) base[slot_b] = de_objeto((Obj *)nueva_celda(base[slot_b]));
+        SIGUIENTE();
+    }
     if (it->indice >= it->lista->largo) {
         ip = ip + relativo;
         SIGUIENTE();
@@ -5002,6 +5206,74 @@ L_RELANZAR: {
     memcpy(texto, vm->error, sizeof(vm->error));
     error_en(vm->linea_error, "%s", texto);
     SIGUIENTE();
+}
+
+L_GEN_CREAR: {
+    uint32_t argc = LEER_U32();
+    Valor callee = vm->sp[-1 - (int32_t)argc];
+    int linea = (int)linea_de((uint32_t)(ip - marco->funcion->codigo) - 1);
+    if (callee.etiqueta != T_OBJ || callee.v.obj->tipo != O_FUNCION) {
+        char texto[256];
+        texto_de(callee, texto, sizeof(texto));
+        error_en(linea, "'generar' espera una función con 'producir', no '%s'", texto);
+    }
+    Cierre *cierre = (Cierre *)callee.v.obj;
+    if (!cierre->funcion->es_generador) {
+        error_en(linea, "la función '%s' no tiene 'producir': no se puede usar con 'generar'",
+                 cierre->funcion->nombre->datos);
+    }
+    if (argc > cierre->funcion->aridad) {
+        error_en(linea, "la función '%s' espera %u argumento(s), recibió %u",
+                 cierre->funcion->nombre->datos, cierre->funcion->aridad, argc);
+    }
+    Generador *g = nuevo_objeto(sizeof(Generador), O_GENERADOR);
+    g->funcion = cierre->funcion;
+    g->cierre = cierre;
+    g->estado = 3;   /* sin arrancar */
+    g->tiene_valor = 0;
+    g->n_manejadores_guardados = 0;
+    g->n_args = argc;
+    g->n_pila = argc;
+    g->ip_guardado = NULL;
+    g->ultimo_valor = de_nulo();
+    g->vm = vm;
+    for (uint32_t i = 0; i < argc; i++)
+        g->pila[i] = vm->sp[(int32_t)i - (int32_t)argc];
+    vm->sp -= argc + 1;
+    PUSH(de_objeto((Obj *)g));
+    SIGUIENTE();
+}
+
+L_PRODUCIR: {
+    Generador *g = vm->gen_actual;
+    int linea = (int)linea_de((uint32_t)(ip - marco->funcion->codigo) - 1);
+    if (!g || vm->marco->funcion != g->funcion)
+        error_en(linea, "'producir' solo va dentro de la función generadora");
+    g->ultimo_valor = POP();
+    g->ip_guardado = ip;
+    size_t n = (size_t)(vm->sp - marco->base);
+    if (n > GEN_PILA_MAX)
+        error_en(linea, "el generador necesita demasiada pila (%zu ranuras)", n);
+    memcpy(g->pila, marco->base, n * sizeof(Valor));
+    g->n_pila = (uint32_t)n;
+    g->marco_guardado = *vm->marco;
+    g->estado = 0;
+    g->tiene_valor = 1;
+    /* guardar los 'intenta' abiertos dentro del generador (relativos) */
+    uint32_t abiertos = vm->n_manejadores - vm->marco->n_manejadores;
+    if (abiertos > GEN_MANEJAS_MAX)
+        error_en(linea, "demasiados 'intenta' abiertos en el generador");
+    for (uint32_t i = 0; i < abiertos; i++) {
+        Maneja *m = &vm->manejadores[vm->marco->n_manejadores + i];
+        g->manejadores[i].diff_marco = (int32_t)(m->marco - vm->marco);
+        g->manejadores[i].offset_sp = (uint32_t)(m->sp - marco->base);
+        g->manejadores[i].pc = m->pc;
+    }
+    g->n_manejadores_guardados = abiertos;
+    vm->n_manejadores = vm->marco->n_manejadores;
+    vm->ultimo_valor = g->ultimo_valor;
+    vm->marco -= 1;
+    return;   /* sale del bucle: gen_reanudar devuelve el valor al llamador */
 }
 
 L_EXPR_SENT: {
@@ -7865,6 +8137,7 @@ static void instalar_nativas_estandar(JP_VM *v) {
     instalar_nativa("numero", 1, nativa_numero);
     instalar_nativa("texto", 1, nativa_texto);
     instalar_nativa("tipo", 1, nativa_tipo);
+    instalar_nativa("siguiente", 1, nativa_siguiente);
     instalar_nativa("raiz", 1, nativa_raiz);
     instalar_nativa("absoluto", 1, nativa_absoluto);
     instalar_nativa("piso", 1, nativa_piso);

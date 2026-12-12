@@ -139,8 +139,8 @@ class TestSinMotorBinario(unittest.TestCase):
     def test_version_formato(self):
         from jp.compilar_nativo import VERSION_FORMATO
 
-        # v4 (F8): superinstrucciones y locales con operando estrecho.
-        self.assertEqual(VERSION_FORMATO, 4)
+        # v5 (F8 paso 2): LLAMAR_DIRECTO con caché inline.
+        self.assertEqual(VERSION_FORMATO, 5)
 
 
 if __name__ == "__main__":

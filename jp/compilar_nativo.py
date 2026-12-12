@@ -148,6 +148,7 @@ OP_MENOR_IG_SF = 75            # i32 rel
 OP_MAYOR_IG_SF = 76            # i32 rel
 OP_GET_LOCAL_E = 77            # palabra estrecha: (slot << 8) | opcode
 OP_SET_LOCAL_E = 78            # palabra estrecha: (slot << 8) | opcode
+OP_LLAMAR_DIRECTO = 79         # u32 gidx, u32 argc: args en pila; callee = global[gidx]
 
 NOMBRES_OP = {
     OP_CONST_I: "CONST_I", OP_CONST_D: "CONST_D", OP_CONST_S: "CONST_S",
@@ -180,6 +181,7 @@ NOMBRES_OP = {
     OP_DIF_SF: "DIF_SF", OP_MENOR_SF: "MENOR_SF", OP_MAYOR_SF: "MAYOR_SF",
     OP_MENOR_IG_SF: "MENOR_IG_SF", OP_MAYOR_IG_SF: "MAYOR_IG_SF",
     OP_GET_LOCAL_E: "GET_LOCAL_E", OP_SET_LOCAL_E: "SET_LOCAL_E",
+    OP_LLAMAR_DIRECTO: "LLAMAR_DIRECTO",
 }
 
 _SF_DE = {
@@ -188,7 +190,7 @@ _SF_DE = {
 }
 
 MAGIA = b"JPB1"
-VERSION_FORMATO = 4
+VERSION_FORMATO = 5
 
 
 # Métodos que el motor en C todavía no implementa (se rechazan al compilar para
@@ -1340,6 +1342,19 @@ class CompiladorNativo:
                     raise NoSoportadoNativo(
                         f"el método '{indice.valor}()' aún no está en el motor nativo", linea
                     )
+            # F8 paso 2: si el callee es una variable global a secas,
+            # LLAMAR_DIRECTO se la lleva como operando (caché inline en la
+            # VM por índice de global): no se emite GET_GLOBAL ni se apila
+            # el callee.
+            if isinstance(nodo.callee, NodoVariable):
+                clase, indice_g = self._resolver(nodo.callee.nombre)
+                if clase == "global":
+                    for argumento in nodo.argumentos:
+                        self._expresion(argumento)
+                    actual.emitir(
+                        OP_LLAMAR_DIRECTO, indice_g, len(nodo.argumentos), linea=linea
+                    )
+                    return
             self._expresion(nodo.callee)
             for argumento in nodo.argumentos:
                 self._expresion(argumento)

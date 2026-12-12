@@ -53,9 +53,10 @@ enum {
     OP_MAYOR_IG_SF = 76,         /* i32 rel */
     OP_GET_LOCAL_E = 77,         /* palabra estrecha: (slot << 8) | opcode */
     OP_SET_LOCAL_E = 78,         /* palabra estrecha: (slot << 8) | opcode */
+    OP_LLAMAR_DIRECTO = 79,      /* u32 gidx, u32 argc: args en pila; callee = global[gidx] */
 };
 
-#define VERSION_FORMATO 4
+#define VERSION_FORMATO 5
 
 /* ------------------------------------------------- conjunto de nombres */
 
@@ -1779,6 +1780,20 @@ static int compilar_expresion(Compilador *c, const JpNodo *nodo) {
                 emitir_i(f, OP_LLAMAR, nodo->hijos.n, linea);
                 parchar_aqui(f, al_fin);
                 return !c->fallo;
+            }
+            /* F8 paso 2: si el callee es una variable global a secas,
+             * LLAMAR_DIRECTO se la lleva como operando (caché inline en la
+             * VM por índice de global): no se emite GET_GLOBAL ni se apila
+             * el callee. */
+            if (nodo->callee->tipo == N_VARIABLE) {
+                int indice = 0;
+                if (resolver(c, nodo->callee->nombre, &indice) == 3) {
+                    for (int i = 0; i < nodo->hijos.n; i++) {
+                        if (!compilar_expresion(c, nodo->hijos.datos[i])) return 0;
+                    }
+                    emitir_ii(f, OP_LLAMAR_DIRECTO, indice, nodo->hijos.n, linea);
+                    return !c->fallo;
+                }
             }
             if (!compilar_expresion(c, nodo->callee)) return 0;
             for (int i = 0; i < nodo->hijos.n; i++) {

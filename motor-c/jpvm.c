@@ -964,6 +964,20 @@ static void texto_de(Valor v, char *salida, size_t tamano) {
 static void marcar(Valor v);
 static void marcar_objeto(Obj *obj);
 
+/* F8 paso 2: caché inline de LLAMAR_DIRECTO, por índice de global. La
+ * entrada guarda el cierre esperado y su función: si la global sigue
+ * apuntando al mismo objeto, el camino rápido se salta toda la cadena de
+ * despacho de LLAMAR. El cierre cacheado se marca como raíz en el GC, así
+ * que su dirección no puede reciclarse y la comparación por puntero es
+ * segura. */
+static Obj *llamada_directo_obj[GLOBALES_MAX];
+static Funcion *llamada_directo_fun[GLOBALES_MAX];
+
+static void llamada_directo_limpiar(void) {
+    memset(llamada_directo_obj, 0, sizeof llamada_directo_obj);
+    memset(llamada_directo_fun, 0, sizeof llamada_directo_fun);
+}
+
 static void marcar_objeto(Obj *obj) {
     if (!obj || obj->marcado) return;
     obj->marcado = 1;
@@ -1048,6 +1062,9 @@ static void recolectar(void) {
         for (uint32_t i = 0; i < m->n_upvalues; i++) marcar_objeto(m->upvalues[i]);
     }
     for (uint32_t i = 0; i < vm->n_globales; i++) marcar(vm->globales[i].valor);
+    /* la caché de LLAMAR_DIRECTO mantiene vivos los cierres que guarda */
+    for (uint32_t i = 0; i < GLOBALES_MAX; i++)
+        if (llamada_directo_obj[i]) marcar_objeto(llamada_directo_obj[i]);
     /* el registro de nativas es una raíz de por vida: al cargar el programa
      * el contador de globales se reinicia y las Nativa quedarían solo en
      * este array; sin marcarlas, el barrido las liberaba y cualquier
@@ -3600,7 +3617,7 @@ static JP_Status preparar_programa(uint8_t *blob, size_t largo) {
     uint32_t n_cadenas = leer_u32(blob + pos); pos += 4;
     uint32_t n_globales = leer_u32(blob + pos); pos += 4;
     pos += 4;
-    if (version != 1 && version != 2 && version != 3 && version != 4) {
+    if (version != 1 && version != 2 && version != 3 && version != 4 && version != 5) {
         snprintf(vm->error, sizeof(vm->error), "versión de bytecode no soportada: %u", version);
         vm->linea_error = 0; vm->error_activo = 1; vm->ultimo_status = JP_ERROR_UNSUPPORTED;
         return JP_ERROR_UNSUPPORTED;
@@ -3615,6 +3632,7 @@ static JP_Status preparar_programa(uint8_t *blob, size_t largo) {
     }
 
     vm->n_globales = n_globales < GLOBALES_MAX ? n_globales : GLOBALES_MAX;
+    llamada_directo_limpiar();  /* el programa anterior invalida la caché */
     for (uint32_t i = 0; i < n_globales; i++) {
         uint32_t indice = leer_u32(blob + pos); pos += 4;
         if (i < GLOBALES_MAX) {
@@ -4267,9 +4285,9 @@ static void bucle_interno(uint32_t pc_inicio) {   /* el bucle real; el envoltori
         /* superinstrucciones (F8) */
         &&L_LOCAL_MENOS_CONST, &&L_IGUAL_SF, &&L_DIF_SF, &&L_MENOR_SF,
         &&L_MAYOR_SF, &&L_MENOR_IG_SF, &&L_MAYOR_IG_SF,
-        &&L_GET_LOCAL_E, &&L_SET_LOCAL_E,
+        &&L_GET_LOCAL_E, &&L_SET_LOCAL_E, &&L_LLAMAR_DIRECTO,
         /* el despacho enmascara con 0xFF: el resto son opcodes inválidos */
-        [79 ... 255] = &&L_OP_INVALIDO,
+        [80 ... 255] = &&L_OP_INVALIDO,
     };
 
     #define PUSH(v) (*vm->sp++ = (v))
@@ -4286,6 +4304,9 @@ static void bucle_interno(uint32_t pc_inicio) {   /* el bucle real; el envoltori
     register uint32_t *ip = marco->funcion->codigo + pc_inicio;
     register Valor *base = marco->base;
     uint64_t pasos = 0;
+    /* compartidos entre L_LLAMAR, L_LLAMAR_DIRECTO y cuerpo_llamada */
+    uint32_t argc_ll;
+    Valor callee_ll;
 
     #define SIGUIENTE() do { \
         if (++pasos >= PASOS_LOTE) { pasos = 0; run_ceder(); } \
@@ -4580,8 +4601,73 @@ L_IMPRIMIR: {
 }
 
 L_LLAMAR: {
+    argc_ll = LEER_U32();
+    callee_ll = vm->sp[-1 - (int32_t)argc_ll];
+    goto cuerpo_llamada;
+}
+L_LLAMAR_DIRECTO: {
+    uint32_t rel = LEER_U32();
     uint32_t argc = LEER_U32();
-    Valor callee = vm->sp[-1 - (int32_t)argc];
+    uint32_t gidx = marco->funcion->gbase + rel;
+    Global *g = &vm->globales[gidx];
+    Valor callee = g->valor;
+    if (callee.etiqueta == T_OBJ && callee.v.obj == llamada_directo_obj[gidx]) {
+        /* camino rápido: la global sigue apuntando al mismo cierre */
+        Cierre *cierre = (Cierre *)callee.v.obj;
+        Funcion *f = cierre->funcion;
+        int con_defectos = f->codigo[0] == 57;
+        if (argc > f->aridad || (!con_defectos && argc != f->aridad)) {
+            ACTUALIZAR_IP();
+            error_en((int)linea_de((uint32_t)(ip - marco->funcion->codigo) - 1),
+                     "la función '%s' espera %u argumento(s), recibió %u",
+                     f->nombre->datos, f->aridad, argc);
+        }
+        if (vm->marco - vm->marcos >= MARCOS_MAX - 1)
+            error_en(0, "desbordamiento de pila (¿recursión infinita?)");
+        /* mismo layout que LLAMAR: el callee queda bajo los args */
+        memmove(vm->sp - argc + 1, vm->sp - argc, sizeof(Valor) * argc);
+        vm->sp[-(int32_t)argc] = callee;
+        vm->sp += 1;
+        Valor *nueva_base = vm->sp - argc - 1;
+        for (uint32_t i = argc; i < f->n_slots; i++)
+            *vm->sp++ = i < f->aridad ? de_centinela() : de_nulo();
+        ACTUALIZAR_IP();
+        vm->marco += 1;
+        vm->marco->funcion = f;
+        vm->marco->base = nueva_base + 1;
+        vm->marco->ip = f->codigo;
+        vm->marco->upvalues = cierre->upvalues;
+        vm->marco->n_upvalues = cierre->n_upvalues;
+        vm->marco->n_manejadores = vm->n_manejadores;
+        vm->marco->n_args = argc;
+        RECARGAR();
+        SIGUIENTE();
+    }
+    if (!g->definido) {
+        ACTUALIZAR_IP();
+        error_en((int)linea_de((uint32_t)(ip - marco->funcion->codigo) - 1),
+                 "variable no definida: '%s'", g->nombre->datos);
+    }
+    /* llenar o vaciar la caché según lo que traiga la global */
+    if (callee.etiqueta == T_OBJ && callee.v.obj->tipo == O_FUNCION &&
+        !((Cierre *)callee.v.obj)->funcion->es_generador) {
+        llamada_directo_obj[gidx] = callee.v.obj;
+        llamada_directo_fun[gidx] = ((Cierre *)callee.v.obj)->funcion;
+    } else {
+        llamada_directo_obj[gidx] = NULL;
+        llamada_directo_fun[gidx] = NULL;
+    }
+    /* insertar el callee bajo los args y seguir como en LLAMAR */
+    memmove(vm->sp - argc + 1, vm->sp - argc, sizeof(Valor) * argc);
+    vm->sp[-(int32_t)argc] = callee;
+    vm->sp += 1;
+    callee_ll = callee;
+    argc_ll = argc;
+    goto cuerpo_llamada;
+}
+cuerpo_llamada: {
+    uint32_t argc = argc_ll;
+    Valor callee = callee_ll;
     if (callee.etiqueta == T_OBJ && callee.v.obj->tipo == O_LIGADA) {
         /* "hola".mayusculas() -> mayusculas("hola"): el receptor entra como
          * primer argumento y el callee pasa a ser la nativa. */
@@ -6592,6 +6678,7 @@ static void jp_liberar_programa(JP_VM *v) {
 }
 
 static void jp_limpiar_vm(JP_VM *v) {
+    llamada_directo_limpiar();
     jp_liberar_programa(v);
     jp_liberar_objetos(v);
     v->n_globales = 0;

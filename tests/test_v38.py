@@ -139,8 +139,8 @@ class TestSinMotorBinario(unittest.TestCase):
     def test_version_formato(self):
         from jp.compilar_nativo import VERSION_FORMATO
 
-        # v3 (F2): añade el flag 'es_generador' por función.
-        self.assertEqual(VERSION_FORMATO, 3)
+        # v4 (F8): superinstrucciones y locales con operando estrecho.
+        self.assertEqual(VERSION_FORMATO, 4)
 
 
 if __name__ == "__main__":

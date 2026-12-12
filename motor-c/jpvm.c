@@ -3600,7 +3600,7 @@ static JP_Status preparar_programa(uint8_t *blob, size_t largo) {
     uint32_t n_cadenas = leer_u32(blob + pos); pos += 4;
     uint32_t n_globales = leer_u32(blob + pos); pos += 4;
     pos += 4;
-    if (version != 1 && version != 2 && version != 3) {
+    if (version != 1 && version != 2 && version != 3 && version != 4) {
         snprintf(vm->error, sizeof(vm->error), "versión de bytecode no soportada: %u", version);
         vm->linea_error = 0; vm->error_activo = 1; vm->ultimo_status = JP_ERROR_UNSUPPORTED;
         return JP_ERROR_UNSUPPORTED;
@@ -4264,6 +4264,12 @@ static void bucle_interno(uint32_t pc_inicio) {   /* el bucle real; el envoltori
         &&L_DESESTRUCTURAR, &&L_VERIFICAR_TIPO, &&L_VERIFICAR_ARG, &&L_VERIFICAR_RET,
         &&L_IMPORTAR, &&L_LANZAR, &&L_RELANZAR,
         &&L_PRODUCIR, &&L_GEN_CREAR,
+        /* superinstrucciones (F8) */
+        &&L_LOCAL_MENOS_CONST, &&L_IGUAL_SF, &&L_DIF_SF, &&L_MENOR_SF,
+        &&L_MAYOR_SF, &&L_MENOR_IG_SF, &&L_MAYOR_IG_SF,
+        &&L_GET_LOCAL_E, &&L_SET_LOCAL_E,
+        /* el despacho enmascara con 0xFF: el resto son opcodes inválidos */
+        [79 ... 255] = &&L_OP_INVALIDO,
     };
 
     #define PUSH(v) (*vm->sp++ = (v))
@@ -4283,7 +4289,7 @@ static void bucle_interno(uint32_t pc_inicio) {   /* el bucle real; el envoltori
 
     #define SIGUIENTE() do { \
         if (++pasos >= PASOS_LOTE) { pasos = 0; run_ceder(); } \
-        goto *etiquetas[(uint32_t)*ip++]; \
+        goto *etiquetas[(uint32_t)*ip++ & 0xFF]; \
     } while (0)
     #define ACTUALIZAR_IP() (vm->marco->ip = ip)
     #define RECARGAR() (marco = vm->marco, ip = marco->ip, base = marco->base)
@@ -4472,6 +4478,66 @@ L_MAYOR: SALTO_COMPARACION(>, ">")
 L_MENOR_IG: SALTO_COMPARACION(<=, "<=")
 L_MAYOR_IG: SALTO_COMPARACION(>=, ">=")
 #undef SALTO_COMPARACION
+
+/* ---- superinstrucciones (F8) ---- */
+
+L_GET_LOCAL_E: {
+    uint32_t slot = (uint32_t)ip[-1] >> 8;
+    PUSH(base[slot]);
+    SIGUIENTE();
+}
+L_SET_LOCAL_E: {
+    uint32_t slot = (uint32_t)ip[-1] >> 8;
+    base[slot] = vm->sp[-1];
+    SIGUIENTE();
+}
+L_LOCAL_MENOS_CONST: {
+    uint32_t slot = LEER_U32();
+    int64_t cst = LEER_I32();
+    Valor a = base[slot];
+    if (a.etiqueta == T_INT) {
+        int64_t r;
+        if (!__builtin_sub_overflow(a.v.entero, cst, &r)) { PUSH(de_entero(r)); SIGUIENTE(); }
+    }
+    PUSH(op_resta(a, de_entero(cst), (int)linea_de((uint32_t)(ip - marco->funcion->codigo) - 3)));
+    SIGUIENTE();
+}
+#define SALTO_COMPARACION_SF(simbolo, expresion)                                       \
+    {                                                                                  \
+        int32_t relativo = LEER_I32();                                                 \
+        Valor b = POP(), a = POP();                                                    \
+        int verdad;                                                                    \
+        if (a.etiqueta == T_INT && b.etiqueta == T_INT) {                              \
+            verdad = (a.v.entero simbolo b.v.entero);                                  \
+        } else {                                                                       \
+            exigir_numeros(a, b, expresion,                                            \
+                           (int)linea_de((uint32_t)(ip - marco->funcion->codigo) - 2)); \
+            verdad = (a_double(a) simbolo a_double(b));                                \
+        }                                                                              \
+        if (!verdad) ip = ip + relativo;                                               \
+        SIGUIENTE();                                                                   \
+    }
+L_IGUAL_SF: {
+    int32_t relativo = LEER_I32();
+    Valor b = POP(), a = POP();
+    if (!iguales(a, b)) ip = ip + relativo;
+    SIGUIENTE();
+}
+L_DIF_SF: {
+    int32_t relativo = LEER_I32();
+    Valor b = POP(), a = POP();
+    if (iguales(a, b)) ip = ip + relativo;
+    SIGUIENTE();
+}
+L_MENOR_SF: SALTO_COMPARACION_SF(<, "<")
+L_MAYOR_SF: SALTO_COMPARACION_SF(>, ">")
+L_MENOR_IG_SF: SALTO_COMPARACION_SF(<=, "<=")
+L_MAYOR_IG_SF: SALTO_COMPARACION_SF(>=, ">=")
+#undef SALTO_COMPARACION_SF
+L_OP_INVALIDO:
+    ACTUALIZAR_IP();
+    error_en(0, "opcode inválido: %u", (unsigned)ip[-1]);
+    SIGUIENTE();
 
 L_SALTO: {
     int32_t relativo = LEER_I32();

@@ -138,6 +138,17 @@ OP_RELANZAR = 67               # vuelve a lanzar el error guardado (tras un 'fin
 OP_PRODUCIR = 68               # popea el valor y lo cede (solo en generadores)
 OP_GEN_CREAR = 69              # u32 argc: callee y args en pila -> generador
 
+# Superinstrucciones (F8): mismo enum que motor-c/compilar.c.
+OP_LOCAL_MENOS_CONST = 70      # u32 slot, i32 c: empuja base[slot] - c
+OP_IGUAL_SF = 71               # i32 rel: compara y salta si falso
+OP_DIF_SF = 72                 # i32 rel
+OP_MENOR_SF = 73               # i32 rel
+OP_MAYOR_SF = 74               # i32 rel
+OP_MENOR_IG_SF = 75            # i32 rel
+OP_MAYOR_IG_SF = 76            # i32 rel
+OP_GET_LOCAL_E = 77            # palabra estrecha: (slot << 8) | opcode
+OP_SET_LOCAL_E = 78            # palabra estrecha: (slot << 8) | opcode
+
 NOMBRES_OP = {
     OP_CONST_I: "CONST_I", OP_CONST_D: "CONST_D", OP_CONST_S: "CONST_S",
     OP_NULO: "NULO", OP_VERDADERO: "VERDADERO", OP_FALSO: "FALSO",
@@ -165,10 +176,19 @@ NOMBRES_OP = {
     OP_VERIFICAR_ARG: "VERIFICAR_ARG", OP_VERIFICAR_RET: "VERIFICAR_RET",
     OP_IMPORTAR: "IMPORTAR", OP_LANZAR: "LANZAR", OP_RELANZAR: "RELANZAR",
     OP_PRODUCIR: "PRODUCIR", OP_GEN_CREAR: "GEN_CREAR",
+    OP_LOCAL_MENOS_CONST: "LOCAL_MENOS_CONST", OP_IGUAL_SF: "IGUAL_SF",
+    OP_DIF_SF: "DIF_SF", OP_MENOR_SF: "MENOR_SF", OP_MAYOR_SF: "MAYOR_SF",
+    OP_MENOR_IG_SF: "MENOR_IG_SF", OP_MAYOR_IG_SF: "MAYOR_IG_SF",
+    OP_GET_LOCAL_E: "GET_LOCAL_E", OP_SET_LOCAL_E: "SET_LOCAL_E",
+}
+
+_SF_DE = {
+    OP_IGUAL: OP_IGUAL_SF, OP_DIF: OP_DIF_SF, OP_MENOR: OP_MENOR_SF,
+    OP_MAYOR: OP_MAYOR_SF, OP_MENOR_IG: OP_MENOR_IG_SF, OP_MAYOR_IG: OP_MAYOR_IG_SF,
 }
 
 MAGIA = b"JPB1"
-VERSION_FORMATO = 3
+VERSION_FORMATO = 4
 
 
 # Métodos que el motor en C todavía no implementa (se rechazan al compilar para
@@ -409,11 +429,48 @@ class _Funcion:
         self.const_s: list[str] = []
         self.scopes: list[dict[str, int]] = [{}]
         self.modulo = 0  # índice del módulo (programa o 'importar') que la define
+        # Estado para las fusiones (superinstrucciones): pc de la última
+        # emisión fusionable; -1 si la última instrucción no lo permite.
+        self.pc_get_local = -1
+        self.fin_get_local = -1
+        self.pc_const_i = -1
+        self.pc_comparacion = -1
 
     # --- emisión (todo el bytecode son palabras de 32 bits) ---
+    def _anotar_fusion(self, op: int, pc: int) -> None:
+        # Un CONST_I no invalida el GET_LOCAL previo: el par es el patrón.
+        self.pc_comparacion = -1
+        if op == OP_GET_LOCAL:
+            self.pc_get_local = pc
+            self.fin_get_local = pc + 2
+            self.pc_const_i = -1
+        elif op == OP_CONST_I:
+            self.pc_const_i = pc
+        else:
+            self.pc_get_local = self.fin_get_local = self.pc_const_i = -1
+            if OP_IGUAL <= op <= OP_MAYOR_IG:
+                self.pc_comparacion = pc
+
     def emitir(self, op: int, *operandos: object, linea: int = 0) -> int:
+        # Locales con operando estrecho: caben en la propia palabra del opcode.
+        if (op in (OP_GET_LOCAL, OP_SET_LOCAL) and len(operandos) == 1
+                and isinstance(operandos[0], int)
+                and 0 <= operandos[0] < (1 << 24)):
+            pc = len(self.palabras)
+            self.lineas.append((pc, linea))
+            op_e = OP_GET_LOCAL_E if op == OP_GET_LOCAL else OP_SET_LOCAL_E
+            self.palabras.append((operandos[0] << 8) | op_e)
+            self.pc_comparacion = -1
+            if op == OP_GET_LOCAL:
+                self.pc_get_local = pc
+                self.fin_get_local = pc + 1
+                self.pc_const_i = -1
+            else:
+                self.pc_get_local = self.fin_get_local = self.pc_const_i = -1
+            return pc
         pc = len(self.palabras)
         self.lineas.append((pc, linea))
+        self._anotar_fusion(op, pc)
         self.palabras.append(op)
         for operando in operandos:
             if isinstance(operando, bool):
@@ -441,6 +498,7 @@ class _Funcion:
     def emitir_i64(self, valor: int, linea: int = 0) -> int:
         pc = len(self.palabras)
         self.lineas.append((pc, linea))
+        self._anotar_fusion(OP_CONST_I, pc)
         self.palabras.append(OP_CONST_I)
         self.palabras.append(valor & 0xFFFFFFFF)
         self.palabras.append((valor >> 32) & 0xFFFFFFFF)
@@ -449,6 +507,7 @@ class _Funcion:
     def emitir_f64(self, valor: float, linea: int = 0) -> int:
         pc = len(self.palabras)
         self.lineas.append((pc, linea))
+        self._anotar_fusion(OP_CONST_D, pc)
         self.palabras.append(OP_CONST_D)
         self.palabras.extend(struct.unpack("<II", struct.pack("<d", valor)))
         return pc
@@ -457,6 +516,47 @@ class _Funcion:
         """Emite un salto con destino pendiente; devuelve la posición del hueco."""
         self.emitir(op, 0, linea=linea)
         return len(self.palabras) - 1
+
+    def emitir_salto_falso_opt(self, linea: int) -> int:
+        """Comparación + salto falso: si lo último emitido fue una comparación,
+        la reescribe a su variante _SF y reserva la palabra del relativo."""
+        n = len(self.palabras)
+        if self.pc_comparacion == n - 1:
+            fusion = _SF_DE[self.palabras[n - 1]]
+            self.palabras[n - 1] = fusion
+            self.pc_comparacion = -1
+            self.palabras.append(0)   # hueco del relativo
+            return n
+        return self.emitir_salto(OP_SALTO_FALSO, linea)
+
+    def fusionar_resta_const(self, linea: int) -> bool:
+        """'local - const': GET_LOCAL slot; CONST_I c; RESTA -> LOCAL_MENOS_CONST."""
+        pc = self.pc_get_local
+        if pc < 0 or self.pc_const_i != self.fin_get_local:
+            return False
+        if self.pc_const_i + 3 != len(self.palabras):
+            return False  # el patrón debe estar al final
+        # Verificación robusta: las palabras siguen siendo las emitidas.
+        w = self.palabras[pc]
+        if (w & 0xFF) == OP_GET_LOCAL_E:
+            slot = w >> 8
+        elif w == OP_GET_LOCAL and self.fin_get_local == pc + 2:
+            slot = self.palabras[pc + 1]
+        else:
+            return False
+        if self.palabras[self.pc_const_i] != OP_CONST_I:
+            return False
+        cst = (self.palabras[self.pc_const_i + 1]
+               | (self.palabras[self.pc_const_i + 2] << 32))
+        if cst >= 2**63:
+            cst -= 2**64
+        if not -2**31 <= cst < 2**31:
+            return False
+        del self.palabras[pc:]
+        while self.lineas and self.lineas[-1][0] >= pc:
+            self.lineas.pop()
+        self.emitir(OP_LOCAL_MENOS_CONST, slot, cst & 0xFFFFFFFF, linea=linea)
+        return True
 
     def parchar(self, hueco: int, destino: int) -> None:
         """Rellena un salto relativo desde la instrucción siguiente."""
@@ -662,7 +762,7 @@ class CompiladorNativo:
 
         elif tipo is NodoSi:
             self._expresion(nodo.condicion)
-            salto_sino = actual.emitir_salto(OP_SALTO_FALSO, linea)
+            salto_sino = actual.emitir_salto_falso_opt(linea)
             self._bloque(nodo.entonces.sentencias, ambito_nuevo=True)
             if nodo.sino is not None:
                 salto_fin = actual.emitir_salto(OP_SALTO, linea)
@@ -675,7 +775,7 @@ class CompiladorNativo:
         elif tipo is NodoMientras:
             inicio = len(actual.palabras)
             self._expresion(nodo.condicion)
-            salto_fin = actual.emitir_salto(OP_SALTO_FALSO, linea)
+            salto_fin = actual.emitir_salto_falso_opt(linea)
             self.iteradores.append((inicio, [], len(actual.palabras), len(self._intentos)))
             self._bloque(nodo.cuerpo.sentencias, ambito_nuevo=True)
             _, saltos_romper, _, _marca = self.iteradores.pop()
@@ -746,7 +846,7 @@ class CompiladorNativo:
                     actual.emitir(OP_GET_LOCAL, reservado, linea=linea)
                     self._expresion(candidato)
                     actual.emitir(OP_IGUAL, linea=linea)
-                    hueco = actual.emitir_salto(OP_SALTO_FALSO, linea)
+                    hueco = actual.emitir_salto_falso_opt(linea)
                     if indice_candidato < len(valores) - 1:
                         # el salto cae al siguiente candidato: no hay nada que parchar
                         continue
@@ -1351,6 +1451,8 @@ class CompiladorNativo:
         op = opciones.get(operador)
         if op is None:
             raise NoSoportadoNativo(f"operador desconocido: {operador}", linea)
+        if op == OP_RESTA and actual.fusionar_resta_const(linea):
+            return
         actual.emitir(op, linea=linea)
 
     # -------------------------------------------------------- empaquetar

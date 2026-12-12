@@ -41,9 +41,21 @@ enum {
     OP_VERIFICAR_TIPO = 62, OP_VERIFICAR_ARG = 63, OP_VERIFICAR_RET = 64,
     OP_IMPORTAR = 65, OP_LANZAR = 66, OP_RELANZAR = 67,
     OP_PRODUCIR = 68, OP_GEN_CREAR = 69,
+
+    /* Superinstrucciones (F8): solo las emite el compilador; ahorran
+     * despachos y lecturas de operandos en el camino caliente. */
+    OP_LOCAL_MENOS_CONST = 70,   /* u32 slot, i32 c: empuja base[slot] - c */
+    OP_IGUAL_SF = 71,            /* i32 rel: compara y salta si falso */
+    OP_DIF_SF = 72,              /* i32 rel */
+    OP_MENOR_SF = 73,            /* i32 rel */
+    OP_MAYOR_SF = 74,            /* i32 rel */
+    OP_MENOR_IG_SF = 75,         /* i32 rel */
+    OP_MAYOR_IG_SF = 76,         /* i32 rel */
+    OP_GET_LOCAL_E = 77,         /* palabra estrecha: (slot << 8) | opcode */
+    OP_SET_LOCAL_E = 78,         /* palabra estrecha: (slot << 8) | opcode */
 };
 
-#define VERSION_FORMATO 3
+#define VERSION_FORMATO 4
 
 /* ------------------------------------------------- conjunto de nombres */
 
@@ -128,6 +140,14 @@ typedef struct {
     Ambito *ambitos;
     int n_ambitos;
     int capacidad_ambitos;
+
+    /* Estado para las fusiones (superinstrucciones): pc de la última
+     * emisión fusionable; -1 si la última instrucción no lo permite. */
+    int pc_get_local;    /* pc del último GET_LOCAL emitido */
+    int fin_get_local;   /* pc siguiente a esa instrucción */
+    int pc_const_i;      /* pc del último CONST_I emitido */
+    long long val_const_i;
+    int pc_comparacion;  /* pc de la última comparación emitida */
 
     Nombres capturadas;
 } Funcion;
@@ -261,9 +281,12 @@ static int cadena_constante(Funcion *f, const char *texto) {
 
 /* Emite `op` con los operandos que describe `formato`:
  *   i=int  q=int64 (dos palabras)  d=double (dos palabras)  s=cadena */
+static void anotar_fusion(Funcion *f, int op, int pc);
+
 static int emitir_formato(Funcion *f, int op, int linea, const char *formato, ...) {
     int pc = f->n_palabras;
     anotar_linea(f, pc, linea);
+    anotar_fusion(f, op, pc);
     palabra(f, op);
     va_list args;
     va_start(args, formato);
@@ -274,6 +297,7 @@ static int emitir_formato(Funcion *f, int op, int linea, const char *formato, ..
             palabra(f, cadena_constante(f, va_arg(args, const char *)));
         } else if (*p == 'q') {
             unsigned long long crudo = (unsigned long long)va_arg(args, long long);
+            f->val_const_i = (long long)crudo;
             palabra(f, (int)(crudo & 0xFFFFFFFFull));
             palabra(f, (int)((crudo >> 32) & 0xFFFFFFFFull));
         } else if (*p == 'd') {
@@ -288,8 +312,38 @@ static int emitir_formato(Funcion *f, int op, int linea, const char *formato, ..
     return pc;
 }
 
+/* Registra qué se emitió por última vez (para las fusiones).
+ * Un CONST_I no invalida el GET_LOCAL previo: el par es el patrón a fusionar. */
+static void anotar_fusion(Funcion *f, int op, int pc) {
+    f->pc_comparacion = -1;
+    if (op == OP_GET_LOCAL) {
+        f->pc_get_local = pc;
+        f->fin_get_local = pc + 2;
+        f->pc_const_i = -1;
+    } else if (op == OP_CONST_I) {
+        f->pc_const_i = pc;
+    } else {
+        f->pc_get_local = f->fin_get_local = f->pc_const_i = -1;
+        if (op >= OP_IGUAL && op <= OP_MAYOR_IG) f->pc_comparacion = pc;
+    }
+}
+
 static int emitir(Funcion *f, int op, int linea) { return emitir_formato(f, op, linea, ""); }
-static int emitir_i(Funcion *f, int op, int a, int linea) { return emitir_formato(f, op, linea, "i", a); }
+static int emitir_i(Funcion *f, int op, int a, int linea) {
+    /* Locales con operando estrecho: caben en la propia palabra del opcode. */
+    if ((op == OP_GET_LOCAL || op == OP_SET_LOCAL) &&
+        (unsigned)a < (1u << 24)) {
+        int op_e = (op == OP_GET_LOCAL) ? OP_GET_LOCAL_E : OP_SET_LOCAL_E;
+        int pc = f->n_palabras;
+        anotar_linea(f, pc, linea);
+        palabra(f, (int)(((unsigned)a << 8) | (unsigned)op_e));
+        f->pc_comparacion = -1;
+        if (op == OP_GET_LOCAL) { f->pc_get_local = pc; f->fin_get_local = pc + 1; f->pc_const_i = -1; }
+        else { f->pc_get_local = f->fin_get_local = f->pc_const_i = -1; }
+        return pc;
+    }
+    return emitir_formato(f, op, linea, "i", a);
+}
 static int emitir_ii(Funcion *f, int op, int a, int b, int linea) {
     return emitir_formato(f, op, linea, "ii", a, b);
 }
@@ -315,6 +369,55 @@ static int emitir_iss(Funcion *f, int op, int a, const char *b, const char *c3, 
 static int emitir_salto(Funcion *f, int op, int linea) {
     emitir_i(f, op, 0, linea);
     return f->n_palabras - 1;
+}
+
+/* ---- superinstrucciones (F8) ---- */
+
+/* 'local - const': GET_LOCAL slot; CONST_I c; RESTA -> LOCAL_MENOS_CONST slot c.
+ * Devuelve 1 si fusionó. */
+static int fusionar_resta_const(Funcion *f, int linea) {
+    int pc = f->pc_get_local;
+    if (pc < 0 || f->pc_const_i != f->fin_get_local) return 0;
+    if (f->pc_const_i + 3 != f->n_palabras) return 0; /* el patrón debe estar al final */
+    /* Verificación robusta: las palabras siguen siendo las emitidas. */
+    unsigned w = (unsigned)f->palabras[pc];
+    int slot;
+    if ((w & 0xFF) == (unsigned)OP_GET_LOCAL_E) slot = (int)(w >> 8);
+    else if (w == (unsigned)OP_GET_LOCAL && f->fin_get_local == pc + 2) slot = f->palabras[pc + 1];
+    else return 0;
+    if (f->palabras[f->pc_const_i] != OP_CONST_I) return 0;
+    long long cst = (long long)(unsigned)f->palabras[f->pc_const_i + 1]
+                  | ((long long)(unsigned)f->palabras[f->pc_const_i + 2] << 32);
+    if (cst < -2147483648LL || cst > 2147483647LL) return 0;
+    f->n_palabras = pc;
+    while (f->n_lineas > 0 && f->lineas_pc[f->n_lineas - 1] >= pc) f->n_lineas--;
+    emitir_ii(f, OP_LOCAL_MENOS_CONST, slot, (int)cst, linea);
+    return 1;
+}
+
+/* Comparación + salto falso: si lo último emitido fue una comparación,
+ * la reescribe a su variante _SF y reserva la palabra del relativo.
+ * Devuelve la posición del hueco (igual que emitir_salto). */
+static int salto_falso_opt(Funcion *f, int linea) {
+    int n = f->n_palabras;
+    if (f->pc_comparacion == n - 1) {
+        int fusion = 0;
+        switch (f->palabras[n - 1]) {
+            case OP_IGUAL: fusion = OP_IGUAL_SF; break;
+            case OP_DIF: fusion = OP_DIF_SF; break;
+            case OP_MENOR: fusion = OP_MENOR_SF; break;
+            case OP_MAYOR: fusion = OP_MAYOR_SF; break;
+            case OP_MENOR_IG: fusion = OP_MENOR_IG_SF; break;
+            case OP_MAYOR_IG: fusion = OP_MAYOR_IG_SF; break;
+        }
+        if (fusion) {
+            f->palabras[n - 1] = fusion;
+            f->pc_comparacion = -1;
+            palabra(f, 0);           /* hueco del relativo */
+            return n;
+        }
+    }
+    return emitir_salto(f, OP_SALTO_FALSO, linea);
 }
 
 static void parchar(Funcion *f, int hueco, int destino) {
@@ -673,6 +776,8 @@ static Funcion *nueva_funcion(Compilador *c, const char *nombre, int aridad, con
     if (!f) return NULL;
     f->nombre = copia_texto(c, nombre ? nombre : "");
     f->aridad = aridad;
+    f->pc_get_local = f->fin_get_local = f->pc_const_i = f->pc_comparacion = -1;
+    f->val_const_i = 0;
     if (capturadas) {
         for (int i = 0; i < capturadas->n; i++) nombres_agregar(&f->capturadas, capturadas->datos[i]);
     }
@@ -1336,7 +1441,7 @@ static int compilar_sentencia(Compilador *c, const JpNodo *nodo) {
 
         case N_SI: {
             if (!compilar_expresion(c, nodo->condicion)) return 0;
-            int salto_sino = emitir_salto(f, OP_SALTO_FALSO, linea);
+            int salto_sino = salto_falso_opt(f, linea);
             if (!compilar_bloque(c, &nodo->entonces->hijos, 1)) return 0;
             if (nodo->sino) {
                 int salto_fin = emitir_salto(f, OP_SALTO, linea);
@@ -1352,7 +1457,7 @@ static int compilar_sentencia(Compilador *c, const JpNodo *nodo) {
         case N_MIENTRAS: {
             int inicio = f->n_palabras;
             if (!compilar_expresion(c, nodo->condicion)) return 0;
-            int salto_fin = emitir_salto(f, OP_SALTO_FALSO, linea);
+            int salto_fin = salto_falso_opt(f, linea);
             empujar_iterador(c, inicio, c->n_intentos);
             if (!compilar_bloque(c, &nodo->cuerpo->hijos, 1)) return 0;
             Iterador *iterador = c->n_iteradores ? &c->iteradores[c->n_iteradores - 1] : NULL;
@@ -1453,7 +1558,7 @@ static int compilar_sentencia(Compilador *c, const JpNodo *nodo) {
                         return 0;
                     }
                     emitir(f, OP_IGUAL, linea);
-                    int hueco = emitir_salto(f, OP_SALTO_FALSO, linea);
+                    int hueco = salto_falso_opt(f, linea);
                     if (j < caso->hijos.n - 1) continue;
                     salto_cuerpo = hueco;
                 }
@@ -1584,6 +1689,7 @@ static int compilar_binario(Compilador *c, const JpNodo *nodo) {
         fallar(c, linea, "operador desconocido: %s", operador);
         return 0;
     }
+    if (op == OP_RESTA && fusionar_resta_const(f, linea)) return !c->fallo;
     emitir(f, op, linea);
     return !c->fallo;
 }

@@ -103,6 +103,8 @@ typedef enum {
 struct Obj {
     uint8_t tipo;
     uint8_t marcado;
+    uint8_t generacion; /* F8 paso 4: 0 = joven (nursery), 1 = viejo (promovido) */
+    uint8_t recordado;  /* F8 paso 4: está en el conjunto recordado del GC */
     Obj *siguiente;
 };
 
@@ -427,9 +429,14 @@ struct JP_VM {
     uint32_t n_funciones;
     char *fuente;
     uint32_t largo_fuente;
-    Obj *objetos;        /* lista de todos los objetos para el GC */
+    Obj *objetos;        /* objetos jóvenes (nursery) para el GC */
+    Obj *objetos_viejos; /* F8 paso 4: objetos promovidos del GC generacional */
     size_t bytes_reservados;
     size_t umbral_gc;
+    size_t bytes_jovenes;      /* F8 paso 4: bytes sin promover */
+    size_t umbral_joven;       /* F8 paso 4: umbral de recolección menor */
+    Obj **recordados;          /* F8 paso 4: conjunto recordado */
+    uint32_t n_recordados, cap_recordados;
     int nativos_instalados;
 
     /* Código AOT compilado al cargar el blob (una página RWX compartida). */
@@ -620,10 +627,28 @@ static void *nuevo_objeto(size_t bytes, uint8_t tipo) {
     Obj *obj = memoria(bytes);
     memset(obj, 0, bytes);
     obj->tipo = tipo;
+    obj->generacion = 0; /* todo objeto nace joven (F8 paso 4) */
     obj->siguiente = vm->objetos;
     vm->objetos = obj;
     vm->bytes_reservados += bytes;
+    vm->bytes_jovenes += bytes;
     return obj;
+}
+
+/* Barrera de escritura del GC generacional (F8 paso 4): toda escritura de un
+ * valor en un objeto que puede ser viejo la anota en el conjunto recordado,
+ * para que la recolección menor encuentre sus hijos jóvenes. */
+static void barrera_escritura(Obj *contenedor) {
+    if (!contenedor || contenedor->generacion != 1 || contenedor->recordado) return;
+    if (vm->n_recordados == vm->cap_recordados) {
+        uint32_t cap = vm->cap_recordados ? vm->cap_recordados * 2 : 64;
+        Obj **nuevos = (Obj **)realloc(vm->recordados, cap * sizeof(Obj *));
+        if (!nuevos) return;
+        vm->recordados = nuevos;
+        vm->cap_recordados = cap;
+    }
+    contenedor->recordado = 1;
+    vm->recordados[vm->n_recordados++] = contenedor;
 }
 
 static Texto *nuevo_texto_largo(const char *datos, uint32_t largo) {
@@ -698,6 +723,7 @@ static void lista_asegurar(Lista *l, uint32_t necesarios) {
 
 static void lista_agregar(Lista *l, Valor v) {
     lista_asegurar(l, l->largo + 1);
+    barrera_escritura((Obj *)l);
     l->elementos[l->largo++] = v;
 }
 
@@ -739,6 +765,7 @@ static void dicto_reindexar(Dicto *d, uint32_t nueva_capacidad) {
 static void dicto_poner(Dicto *d, Texto *clave, Valor valor) {
     uint32_t ranura = dicto_ranura(d, clave);
     if (d->indice[ranura] != 0) {
+        barrera_escritura((Obj *)d);
         d->entradas[d->indice[ranura] - 1].valor = valor;
         return;
     }
@@ -746,6 +773,7 @@ static void dicto_poner(Dicto *d, Texto *clave, Valor valor) {
         d->capacidad *= 2;
         d->entradas = realloc(d->entradas, sizeof(EntradaDict) * d->capacidad);
     }
+    barrera_escritura((Obj *)d);
     d->entradas[d->largo].clave = clave;
     d->entradas[d->largo].valor = valor;
     d->largo += 1;
@@ -819,7 +847,7 @@ static Valor de_objeto(Obj *o) { Valor v; v.etiqueta = T_OBJ; v.v.obj = o; retur
 /* Centinela de "este argumento no vino": la llamada rellena con él los
  * parámetros que faltan y el prólogo DEFECTOS de la función lo sustituye
  * por el valor por defecto. Nunca se ve desde JP. */
-static Obj centinela_defecto = { 250, 1, NULL };
+static Obj centinela_defecto = { 250, 1, 0, 0, NULL };
 static Valor de_centinela(void) { return de_objeto(&centinela_defecto); }
 static int es_sin_valor(Valor v) {
     return v.etiqueta == T_OBJ && v.v.obj == &centinela_defecto;
@@ -969,7 +997,13 @@ static void texto_de(Valor v, char *salida, size_t tamano) {
 /* --------------------------------------------------------------- GC */
 
 static void marcar(Valor v);
+static void marcar_hijos(Obj *obj);
 static void marcar_objeto(Obj *obj);
+
+/* F8 paso 4: 1 durante la recolección menor. En ella los objetos viejos se
+ * presumen vivos y no se recorren: sus hijos jóvenes se alcanzan por el
+ * conjunto recordado. */
+static int gc_menor;
 
 /* F8 paso 2: caché inline de LLAMAR_DIRECTO, por índice de global. La
  * entrada guarda el cierre esperado y su función: si la global sigue
@@ -985,9 +1019,7 @@ static void llamada_directo_limpiar(void) {
     memset(llamada_directo_fun, 0, sizeof llamada_directo_fun);
 }
 
-static void marcar_objeto(Obj *obj) {
-    if (!obj || obj->marcado) return;
-    obj->marcado = 1;
+static void marcar_hijos(Obj *obj) {
     switch (obj->tipo) {
         case O_LISTA: {
             Lista *l = (Lista *)obj;
@@ -1048,16 +1080,34 @@ static void marcar_objeto(Obj *obj) {
             marcar(m->receptor);
             break;
         }
+        case O_TAREA: {
+            Tarea *t = (Tarea *)obj;
+            if (t->tiene_resultado) marcar(t->resultado);
+            break;
+        }
+        case O_CANAL: {
+            Canal *c = (Canal *)obj;
+            for (uint32_t i = 0; i < c->count; i++)
+                marcar(c->buffer[(c->frente + i) % c->capacidad]);
+            break;
+        }
         default:
             break;
     }
+}
+
+static void marcar_objeto(Obj *obj) {
+    if (!obj || obj->marcado) return;
+    if (gc_menor && obj->generacion == 1) return;
+    obj->marcado = 1;
+    marcar_hijos(obj);
 }
 
 static void marcar(Valor v) {
     if (v.etiqueta == T_OBJ) marcar_objeto(v.v.obj);
 }
 
-static void recolectar(void) {
+static void marcar_raices(void) {
     for (JP_Value *h = vm->manejadores_valor; h; h = h->siguiente) marcar(h->valor);
     for (Valor *p = vm->pila; p < vm->sp; p++) marcar(*p);
     /* las cadenas del programa (nombres de funciones/globales/constantes)
@@ -1082,43 +1132,100 @@ static void recolectar(void) {
         if (vm->globales[i].nombre) marcar_objeto((Obj *)vm->globales[i].nombre);
     for (uint32_t i = 0; i < vm->n_modulos; i++) marcar(vm->modulos[i].cache);
     marcar(vm->ultimo_valor);
-    /* las funciones y sus constantes nunca se liberan: son el programa */
-    size_t vivos = 0, total = 0;
+}
+
+static void libera_objeto(Obj *obj) {
+    if (obj->tipo == O_TEXTO) free(((Texto *)obj)->datos);
+    if (obj->tipo == O_LISTA) free(((Lista *)obj)->elementos);
+    if (obj->tipo == O_DICTO) {
+        free(((Dicto *)obj)->entradas);
+        free(((Dicto *)obj)->indice);
+    }
+    if (obj->tipo == O_FUNCION) free(((Cierre *)obj)->upvalues);
+    if (obj->tipo == O_CLASE) {
+        free(((Clase *)obj)->nombres_met);
+        free(((Clase *)obj)->metodos);
+    }
+    if (obj->tipo == O_ANFITRION) {
+        free(((Anfitrion *)obj)->nombre);
+    }
+    free(obj);
+}
+
+/* F8 paso 4: recolección menor. Solo recorre los objetos jóvenes: marca
+ * desde las raíces sin bajar a los objetos viejos (sus hijos jóvenes se
+ * alcanzan por el conjunto recordado), promueve los sobrevivientes a la
+ * generación vieja y libera el resto. */
+static void recolectar_menor(void) {
+    gc_menor = 1;
+    marcar_raices();
+    for (uint32_t i = 0; i < vm->n_recordados; i++)
+        marcar_hijos(vm->recordados[i]);
+    gc_menor = 0;
     Obj **enlace = &vm->objetos;
     while (*enlace) {
         Obj *obj = *enlace;
         if (obj->marcado) {
+            /* sobreviviente: se promueve a la generación vieja */
             obj->marcado = 0;
-            vivos += 1;
-            enlace = &obj->siguiente;
+            *enlace = obj->siguiente;
+            obj->siguiente = vm->objetos_viejos;
+            vm->objetos_viejos = obj;
+            obj->generacion = 1;
         } else {
             *enlace = obj->siguiente;
-            if (obj->tipo == O_TEXTO) free(((Texto *)obj)->datos);
-            if (obj->tipo == O_LISTA) free(((Lista *)obj)->elementos);
-            if (obj->tipo == O_DICTO) {
-                free(((Dicto *)obj)->entradas);
-                free(((Dicto *)obj)->indice);
-            }
-            if (obj->tipo == O_FUNCION) free(((Cierre *)obj)->upvalues);
-            if (obj->tipo == O_CLASE) {
-                free(((Clase *)obj)->nombres_met);
-                free(((Clase *)obj)->metodos);
-            }
-            if (obj->tipo == O_ANFITRION) {
-                free(((Anfitrion *)obj)->nombre);
-            }
-            free(obj);
+            libera_objeto(obj);
         }
-        total += 1;
+    }
+    /* los hijos jóvenes de los viejos recordados ya están promovidos o
+     * libres: sus referencias viejo→joven se volvieron viejo→viejo */
+    for (uint32_t i = 0; i < vm->n_recordados; i++)
+        vm->recordados[i]->recordado = 0;
+    vm->n_recordados = 0;
+    vm->bytes_jovenes = 0;
+}
+
+static void recolectar(void) {
+    marcar_raices();
+    /* las funciones y sus constantes nunca se liberan: son el programa */
+    size_t vivos = 0, total = 0;
+    Obj **enlace = &vm->objetos;
+    for (int pasada = 0; pasada < 2; pasada++) {
+        if (pasada == 1) enlace = &vm->objetos_viejos;
+        while (*enlace) {
+            Obj *obj = *enlace;
+            if (obj->marcado) {
+                obj->marcado = 0;
+                obj->recordado = 0;
+                vivos += 1;
+                enlace = &obj->siguiente;
+            } else {
+                *enlace = obj->siguiente;
+                libera_objeto(obj);
+            }
+            total += 1;
+        }
     }
     (void)total;
     vm->bytes_reservados = 0;
-    for (Obj *obj = vm->objetos; obj; obj = obj->siguiente) vm->bytes_reservados += 32;
+    vm->bytes_jovenes = 0;
+    for (Obj *obj = vm->objetos; obj; obj = obj->siguiente) {
+        vm->bytes_reservados += 32;
+        vm->bytes_jovenes += 32;
+    }
+    for (Obj *obj = vm->objetos_viejos; obj; obj = obj->siguiente)
+        vm->bytes_reservados += 32;
     vm->umbral_gc = vm->bytes_reservados * 2 + 1024 * 1024;
+    vm->n_recordados = 0;
+    (void)vivos;
 }
 
 static void quizas_recolectar(void) {
-    if (vm->bytes_reservados > vm->umbral_gc) recolectar();
+    if (vm->bytes_reservados > vm->umbral_gc) {
+        recolectar();
+        return;
+    }
+    if (vm->bytes_jovenes > vm->umbral_joven) recolectar_menor();
 }
 
 /* ------------------------------------------------------- operaciones */
@@ -1965,6 +2072,7 @@ static Valor nativa_softmax(VM *v, int argc, Valor *args) {
         lista_agregar(salida, de_decimal(e));
         total += e;
     }
+    barrera_escritura((Obj *)salida);
     for (uint32_t i = 0; i < salida->largo; i++) salida->elementos[i] = de_decimal(a_double(salida->elementos[i]) / total);
     return de_lista(salida);
 }
@@ -2509,6 +2617,7 @@ static Valor nativa_insertar(VM *v, int argc, Valor *args) {
     if (i < 0) i = 0;
     if (i > (int64_t)l->largo) i = l->largo;
     lista_agregar(l, de_nulo());
+    barrera_escritura((Obj *)l);
     for (uint32_t k = l->largo - 1; k > (uint32_t)i; k--) l->elementos[k] = l->elementos[k - 1];
     l->elementos[i] = args[2];
     return args[0];
@@ -2532,6 +2641,7 @@ static Valor nativa_quitar(VM *v, int argc, Valor *args) {
         i = (int64_t)l->largo - 1;
     }
     Valor quitado = l->elementos[i];
+    barrera_escritura((Obj *)l);
     for (uint32_t k = (uint32_t)i; k + 1 < l->largo; k++) l->elementos[k] = l->elementos[k + 1];
     l->largo -= 1;
     return quitado;
@@ -2544,6 +2654,7 @@ static Valor nativa_eliminar(VM *v, int argc, Valor *args) {
     Lista *l = (Lista *)args[0].v.obj;
     for (uint32_t i = 0; i < l->largo; i++) {
         if (iguales(l->elementos[i], args[1])) {
+            barrera_escritura((Obj *)l);
             for (uint32_t k = i; k + 1 < l->largo; k++) l->elementos[k] = l->elementos[k + 1];
             l->largo -= 1;
             return de_bool(1);
@@ -5150,6 +5261,8 @@ static void ordenar_estable(Lista *elementos, Lista *claves) {
             elementos->elementos[j] = elementos->elementos[j - 1];
             j -= 1;
         }
+        barrera_escritura((Obj *)claves);
+        barrera_escritura((Obj *)elementos);
         claves->elementos[j] = clave;
         elementos->elementos[j] = elemento;
     }
@@ -5308,6 +5421,7 @@ L_GET_CELDA: {
 }
 L_SET_CELDA: {
     uint32_t slot = LEER_U32();
+    barrera_escritura(base[slot].v.obj);
     ((Celda *)base[slot].v.obj)->valor = vm->sp[-1];
     SIGUIENTE();
 }
@@ -5347,6 +5461,7 @@ L_GET_UPVAL: {
 }
 L_SET_UPVAL: {
     uint32_t indice = LEER_U32();
+    barrera_escritura(marco->upvalues[indice]);
     ((Celda *)marco->upvalues[indice])->valor = vm->sp[-1];
     SIGUIENTE();
 }
@@ -5949,6 +6064,7 @@ L_INDICE_ASIG: {
         if (i < 0 || i >= (int64_t)l->largo)
             error_en((int)linea_de((uint32_t)(ip - marco->funcion->codigo) - 1),
                      "índice fuera de rango: %lld (lista de %u elementos)", (long long)i, l->largo);
+        barrera_escritura((Obj *)l);
         l->elementos[i] = valor;
         PUSH(valor);
         SIGUIENTE();
@@ -6372,6 +6488,7 @@ L_PRODUCIR: {
     int linea = (int)linea_de((uint32_t)(ip - marco->funcion->codigo) - 1);
     if (!g || vm->marco->funcion != g->funcion)
         error_en(linea, "'producir' solo va dentro de la función generadora");
+    barrera_escritura((Obj *)g);
     g->ultimo_valor = POP();
     g->ip_guardado = ip;
     size_t n = (size_t)(vm->sp - marco->base);
@@ -7486,6 +7603,10 @@ JP_Status jp_vm_create(JP_VM **out_vm, JP_Error *error) {
     if (!v->globales) { free(v); *out_vm = NULL; return JP_ERROR_MEMORY; }
     v->semilla = (uint64_t)0x9E3779B97F4A7C15ULL;
     v->umbral_gc = 8u * 1024u * 1024u;
+    v->bytes_jovenes = 0;
+    v->umbral_joven = 1024u * 1024u;
+    v->objetos_viejos = NULL;
+    v->n_recordados = 0;
     v->hilo_dueno = (uintptr_t)&jp_hilo_marca;
     vm = v;
     *out_vm = v;
@@ -7514,7 +7635,8 @@ void jp_vm_destroy(JP_VM *v) {
     v->n_bibliotecas_ffi = 0;
     /* Objetos, programa, stacks y estado. */
     {
-        Obj *obj = v->objetos;
+        for (int pasada = 0; pasada < 2; pasada++) {
+        Obj *obj = pasada == 0 ? v->objetos : v->objetos_viejos;
         while (obj) {
             Obj *siguiente = obj->siguiente;
             switch (obj->tipo) {
@@ -7531,7 +7653,9 @@ void jp_vm_destroy(JP_VM *v) {
             free(obj);
             obj = siguiente;
         }
+        }
         v->objetos = NULL;
+        v->objetos_viejos = NULL;
     }
     free(v->cadenas);
     v->cadenas = NULL;
@@ -7593,6 +7717,10 @@ void jp_vm_destroy(JP_VM *v) {
     v->capacidad_callbacks = 0;
     v->bytes_reservados = 0;
     v->umbral_gc = 8u * 1024u * 1024u;
+    v->bytes_jovenes = 0;
+    v->umbral_joven = 1024u * 1024u;
+    v->objetos_viejos = NULL;
+    v->n_recordados = 0;
     vm = NULL;
     free(v->globales);
     v->globales = NULL;
@@ -7600,7 +7728,8 @@ void jp_vm_destroy(JP_VM *v) {
 }
 
 static void jp_liberar_objetos(JP_VM *v) {
-    Obj *obj = v->objetos;
+    for (int pasada = 0; pasada < 2; pasada++) {
+    Obj *obj = pasada == 0 ? v->objetos : v->objetos_viejos;
     while (obj) {
         Obj *siguiente = obj->siguiente;
         switch (obj->tipo) {
@@ -7615,7 +7744,9 @@ static void jp_liberar_objetos(JP_VM *v) {
         free(obj);
         obj = siguiente;
     }
+    }
     v->objetos = NULL;
+    v->objetos_viejos = NULL;
 }
 
 static void jp_liberar_programa(JP_VM *v) {
@@ -7674,6 +7805,10 @@ static void jp_limpiar_vm(JP_VM *v) {
     v->ultimo_valor = de_nulo();
     v->bytes_reservados = 0;
     v->umbral_gc = 8u * 1024u * 1024u;
+    v->bytes_jovenes = 0;
+    v->umbral_joven = 1024u * 1024u;
+    v->objetos_viejos = NULL;
+    v->n_recordados = 0;
     /* Limpiar tablas de nativas para evitar use-after-free tras reset. */
     for (uint32_t i = 0; i < v->n_nativas_registradas; i++) {
         v->nativas_por_nombre[i] = NULL;
@@ -7778,6 +7913,10 @@ static JP_Status jp_ejecutar_blob(JP_VM *v, JpBlob *blob) {
     v->ultimo_valor = de_nulo();
     v->bytes_reservados = 0;
     v->umbral_gc = 8u * 1024u * 1024u;
+    v->bytes_jovenes = 0;
+    v->umbral_joven = 1024u * 1024u;
+    v->objetos_viejos = NULL;
+    v->n_recordados = 0;
     v->error[0] = '\0';
     v->linea_error = 0;
     v->error_activo = 0;
@@ -8148,6 +8287,7 @@ JP_Status jp_value_list_set(JP_VM *v, JP_Value *value, uint64_t index, const JP_
     if (value->valor.etiqueta != T_OBJ || value->valor.v.obj->tipo != O_LISTA) return jp_error_ruta(v, NULL, JP_ERROR_TYPE, "jp_value_list_set: se esperaba lista");
     Lista *l = (Lista *)value->valor.v.obj;
     if (index >= l->largo) return jp_error_ruta(v, NULL, JP_ERROR_ARGUMENT, "jp_value_list_set: índice fuera de rango");
+    barrera_escritura((Obj *)l);
     l->elementos[index] = nuevo->valor;
     return JP_OK;
 }
@@ -8487,6 +8627,7 @@ static void *tarea_hilo(void *arg) {
     JP_Status st = jp_call(v, t->funcion->nombre->datos, (JP_Value *const *)argv, ta->argc, &resultado, &err);
     if (argv) free(argv);
     if (st == JP_OK && resultado) {
+        barrera_escritura((Obj *)t);
         t->resultado = resultado->valor;
         t->tiene_resultado = 1;
     }
@@ -8572,6 +8713,7 @@ static Valor nativa_enviar(VM *v, int argc, Valor *args) {
         pthread_mutex_unlock(&c->mutex);
         error_en(0, "enviar: canal cerrado");
     }
+    barrera_escritura((Obj *)c);
     c->buffer[c->fondo] = args[1];
     c->fondo = (c->fondo + 1) % c->capacidad;
     c->count++;

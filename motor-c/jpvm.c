@@ -145,6 +145,7 @@ typedef struct Funcion {
     uint32_t n_lineas;
     uint32_t *lineas; /* pares (pc, linea) */
     void *nativo;    /* código AOT (F8 paso 3) o NULL */
+    int nativo_flotante; /* 1 = nativo en modo flotante (F8 paso 3b) */
 } Funcion;
 
 typedef struct {
@@ -3621,12 +3622,16 @@ static int leer_texto_c(LectorC *l, const uint8_t **datos, uint32_t *largo) {
  * centinela y la llamada se re-ejecuta en el intérprete. */
 
 #define AOT_SENTINEL ((int64_t)0x8000000000000000LL)
+/* centinela en modo flotante: NaN silencioso con carga 0x42, que divsd
+ * jamás produce (el 0/0 de x86 emite la QNaN por defecto 0xFFF8...0000) */
+#define AOT_SENT_F 0x7FF8000000000042ULL
 #define AOT_SLOTS_MAX 400
 #define AOT_PILA_MAX 256
 #define AOT_ETQ_EPI 0xFFFFFFFFu
 
 typedef int64_t (*AotFn)(int64_t, int64_t, int64_t);
-static int aot_intento(VM *v, Funcion *f, int argc, Valor *args, int64_t *salida);
+typedef double (*AotFnD)(double, double, double);
+static int aot_intento(VM *v, Funcion *f, int argc, Valor *args, Valor *salida);
 
 typedef struct { uint8_t *d; size_t n, cap; } AotBuf;
 typedef struct { int32_t pos; uint32_t pc; } AotRama;      /* rama interna */
@@ -3644,6 +3649,7 @@ typedef struct {
     int profundidad;
     int n_temps;           /* slots temporales asignados */
     int32_t etq_okmod;     /* etiqueta interna del ajuste de MOD */
+    int flotante;          /* 1 = modo flotante: todo son doubles */
     int ok;
 } AotE;
 
@@ -3734,6 +3740,52 @@ static void aot_shr63(AotBuf *b, int r8o9) {
 }
 static void aot_add_rdx_rcx(AotBuf *b) { aot_b1(b, 0x48); aot_b1(b, 0x01); aot_b1(b, 0xCA); }
 
+/* ---- SSE2 (modo flotante: los valores son doubles) ---- */
+
+static void aot_movsd_xm(AotBuf *b, int xmm, int disp) {  /* xmm <- [rbp+disp] */
+    aot_b1(b, 0xF2); aot_b1(b, 0x0F); aot_b1(b, 0x10);
+    if (disp >= -128 && disp <= 127) {
+        aot_b1(b, (uint8_t)((1 << 6) | ((xmm & 7) << 3) | 5)); aot_b1(b, (uint8_t)disp);
+    } else {
+        aot_b1(b, (uint8_t)((2 << 6) | ((xmm & 7) << 3) | 5)); aot_b4(b, disp);
+    }
+}
+static void aot_movsd_mx(AotBuf *b, int disp, int xmm) {  /* [rbp+disp] <- xmm */
+    aot_b1(b, 0xF2); aot_b1(b, 0x0F); aot_b1(b, 0x11);
+    if (disp >= -128 && disp <= 127) {
+        aot_b1(b, (uint8_t)((1 << 6) | ((xmm & 7) << 3) | 5)); aot_b1(b, (uint8_t)disp);
+    } else {
+        aot_b1(b, (uint8_t)((2 << 6) | ((xmm & 7) << 3) | 5)); aot_b4(b, disp);
+    }
+}
+static void aot_arit_xm(AotBuf *b, int op, int xmm, int disp) { /* add=58 sub=5C mul=59 div=5E */
+    aot_b1(b, 0xF2); aot_b1(b, 0x0F); aot_b1(b, (uint8_t)op);
+    if (disp >= -128 && disp <= 127) {
+        aot_b1(b, (uint8_t)((1 << 6) | ((xmm & 7) << 3) | 5)); aot_b1(b, (uint8_t)disp);
+    } else {
+        aot_b1(b, (uint8_t)((2 << 6) | ((xmm & 7) << 3) | 5)); aot_b4(b, disp);
+    }
+}
+static void aot_ucomisd_xm(AotBuf *b, int xmm, int disp) { /* compara xmm con [rbp+disp] */
+    aot_b1(b, 0x66); aot_b1(b, 0x0F); aot_b1(b, 0x2E);
+    if (disp >= -128 && disp <= 127) {
+        aot_b1(b, (uint8_t)((1 << 6) | ((xmm & 7) << 3) | 5)); aot_b1(b, (uint8_t)disp);
+    } else {
+        aot_b1(b, (uint8_t)((2 << 6) | ((xmm & 7) << 3) | 5)); aot_b4(b, disp);
+    }
+}
+static void aot_pxor_x1(AotBuf *b) { aot_b1(b, 0x66); aot_b1(b, 0x0F); aot_b1(b, 0xEF); aot_b1(b, 0xC9); } /* pxor xmm1,xmm1 */
+static void aot_movsd_x0_x1(AotBuf *b) { aot_b1(b, 0xF2); aot_b1(b, 0x0F); aot_b1(b, 0x11); aot_b1(b, 0xC1); } /* xmm1 <- xmm0 */
+static void aot_cvt_si2sd(AotBuf *b) { aot_b1(b, 0xF2); aot_b1(b, 0x48); aot_b1(b, 0x0F); aot_b1(b, 0x2A); aot_b1(b, 0xC0); } /* xmm0 = (double)eax */
+static void aot_movq_x_rax(AotBuf *b) { aot_b1(b, 0x66); aot_b1(b, 0x48); aot_b1(b, 0x0F); aot_b1(b, 0x7E); aot_b1(b, 0xC0); } /* rax = bits de xmm0 */
+static void aot_movq_x_r15(AotBuf *b) { aot_b1(b, 0x66); aot_b1(b, 0x49); aot_b1(b, 0x0F); aot_b1(b, 0x6E); aot_b1(b, 0xC7); } /* xmm0 = bits de r15 */
+static void aot_ucomisd_x0x1(AotBuf *b) { aot_b1(b, 0x66); aot_b1(b, 0x0F); aot_b1(b, 0x2E); aot_b1(b, 0xC1); } /* ucomisd xmm0,xmm1 */
+/* prim en modo flotante: xmm0 <- double constante (vía rax, sin pool) */
+static void aot_carga_dbl(AotBuf *b, uint64_t bits) {
+    aot_b1(b, 0x48); aot_b1(b, 0xB8); aot_b8(b, (int64_t)bits); /* movabs rax, bits */
+    aot_b1(b, 0x66); aot_b1(b, 0x48); aot_b1(b, 0x0F); aot_b1(b, 0x6E); aot_b1(b, 0xC0); /* movq xmm0, rax */
+}
+
 /* ---- por función: ramas, pila, emisión ---- */
 
 static void aot_rama(AotE *e, int cc, uint32_t pc_obj) {
@@ -3772,10 +3824,11 @@ static void aot_nuevo_imm(AotE *e, int64_t v) {
     e->pila[e->profundidad].tag = 0;
     e->profundidad++;
 }
-static void aot_copiar(AotE *e, int disp_src, int tag) {
+/* el valor ya está en prim (rax o xmm0): respaldarlo a un slot nuevo */
+static void aot_copiar_f(AotE *e, int tag) {
     int slot = e->f->n_slots + e->n_temps++;
-    aot_mov_rm(&e->b, 0, disp_src);
-    aot_mov_mr(&e->b, AOT_DISP(slot), 0);
+    if (e->flotante) aot_movsd_mx(&e->b, AOT_DISP(slot), 0);
+    else aot_mov_mr(&e->b, AOT_DISP(slot), 0);
     e->pila[e->profundidad].slot = slot;
     e->pila[e->profundidad].tag = tag;
     e->profundidad++;
@@ -3816,13 +3869,34 @@ static int aot_instr(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, uin
     switch (op) {
     case 1: { /* CONST_I */
         int64_t val = (int64_t)(((uint64_t)f->codigo[pc + 1]) | ((uint64_t)f->codigo[pc + 2] << 32));
-        aot_nuevo_imm(e, val);
+        if (e->flotante) {
+            int slot = f->n_slots + e->n_temps++;
+            union { uint64_t bits; double d; } cv; cv.d = (double)val;
+            aot_carga_dbl(&e->b, cv.bits);
+            aot_movsd_mx(&e->b, AOT_DISP(slot), 0);
+            e->pila[e->profundidad].slot = slot; e->pila[e->profundidad].tag = 0;
+            e->profundidad++;
+        } else {
+            aot_nuevo_imm(e, val);
+        }
+        return 3;
+    }
+    case 2: { /* CONST_D: solo en modo flotante */
+        if (!e->flotante) return 0;
+        uint64_t bits = (uint64_t)f->codigo[pc + 1] | ((uint64_t)f->codigo[pc + 2] << 32);
+        int slot = f->n_slots + e->n_temps++;
+        aot_carga_dbl(&e->b, bits);
+        aot_movsd_mx(&e->b, AOT_DISP(slot), 0);
+        e->pila[e->profundidad].slot = slot; e->pila[e->profundidad].tag = 0;
+        e->profundidad++;
         return 3;
     }
     case 7: case 77: { /* GET_LOCAL / estrecho */
         uint32_t slot = op == 77 ? (w >> 8) : f->codigo[pc + 1];
         if (slot >= f->n_slots) return 0;
-        aot_copiar(e, AOT_DISP((int)slot), tag_local[slot] & 1);
+        if (e->flotante) aot_movsd_xm(&e->b, 0, AOT_DISP((int)slot));
+        else aot_mov_rm(&e->b, 0, AOT_DISP((int)slot));
+        aot_copiar_f(e, tag_local[slot] & 1);
         return op == 77 ? 1 : 2;
     }
     default:
@@ -3840,8 +3914,13 @@ static int aot_instr_2(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         AotVal val = e->pila[--e->profundidad];
         if ((tag_local[slot] & 2) && (int)(tag_local[slot] & 1) != val.tag) return 0;
         tag_local[slot] = (uint8_t)(2 | val.tag);
-        aot_mov_rm(&e->b, 0, AOT_DISP(val.slot));
-        aot_mov_mr(&e->b, AOT_DISP((int)slot), 0);
+        if (e->flotante) {
+            aot_movsd_xm(&e->b, 0, AOT_DISP(val.slot));
+            aot_movsd_mx(&e->b, AOT_DISP((int)slot), 0);
+        } else {
+            aot_mov_rm(&e->b, 0, AOT_DISP(val.slot));
+            aot_mov_mr(&e->b, AOT_DISP((int)slot), 0);
+        }
         return op == 78 ? 1 : 2;
     }
     case 16: /* POP */
@@ -3858,18 +3937,42 @@ static int aot_instr_2(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         if (e->profundidad < 2) return 0;
         AotVal b = e->pila[--e->profundidad], a = e->pila[--e->profundidad];
         if (b.tag || a.tag) return 0;
-        aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
-        if (op == 18) aot_arit_rm(&e->b, 0x03, 0, AOT_DISP(b.slot));
-        else if (op == 19) aot_arit_rm(&e->b, 0x2B, 0, AOT_DISP(b.slot));
-        else aot_arit_rm(&e->b, 0xFAF, 0, AOT_DISP(b.slot));
-        aot_rama(e, 0, AOT_ETQ_SENT); /* jo */
         int slot = f->n_slots + e->n_temps++;
-        aot_mov_mr(&e->b, AOT_DISP(slot), 0);
+        if (e->flotante) { /* sin desborde en doubles */
+            aot_movsd_xm(&e->b, 0, AOT_DISP(a.slot));
+            if (op == 18) aot_arit_xm(&e->b, 0x58, 0, AOT_DISP(b.slot));
+            else if (op == 19) aot_arit_xm(&e->b, 0x5C, 0, AOT_DISP(b.slot));
+            else aot_arit_xm(&e->b, 0x59, 0, AOT_DISP(b.slot));
+            aot_movsd_mx(&e->b, AOT_DISP(slot), 0);
+        } else {
+            aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
+            if (op == 18) aot_arit_rm(&e->b, 0x03, 0, AOT_DISP(b.slot));
+            else if (op == 19) aot_arit_rm(&e->b, 0x2B, 0, AOT_DISP(b.slot));
+            else aot_arit_rm(&e->b, 0xFAF, 0, AOT_DISP(b.slot));
+            aot_rama(e, 0, AOT_ETQ_SENT); /* jo */
+            aot_mov_mr(&e->b, AOT_DISP(slot), 0);
+        }
+        e->pila[e->profundidad].slot = slot; e->pila[e->profundidad].tag = 0;
+        e->profundidad++;
+        return 1;
+    }
+    case 21: { /* DIV: solo modo flotante; el cero desvía al intérprete */
+        if (!e->flotante || e->profundidad < 2) return 0;
+        AotVal b = e->pila[--e->profundidad], a = e->pila[--e->profundidad];
+        if (b.tag || a.tag) return 0;
+        aot_pxor_x1(&e->b);                       /* xmm1 = 0.0 */
+        aot_ucomisd_xm(&e->b, 1, AOT_DISP(b.slot));
+        aot_rama(e, 4, AOT_ETQ_SENT);             /* divisor 0.0 (o NaN) -> intérprete */
+        aot_movsd_xm(&e->b, 0, AOT_DISP(a.slot));
+        aot_arit_xm(&e->b, 0x5E, 0, AOT_DISP(b.slot));
+        int slot = f->n_slots + e->n_temps++;
+        aot_movsd_mx(&e->b, AOT_DISP(slot), 0);
         e->pila[e->profundidad].slot = slot; e->pila[e->profundidad].tag = 0;
         e->profundidad++;
         return 1;
     }
     case 22: { /* MOD: resto con el signo del divisor, como la VM */
+        if (e->flotante) return 0; /* '%' no va en modo flotante (como nativo.py) */
         if (e->profundidad < 2) return 0;
         AotVal b = e->pila[--e->profundidad], a = e->pila[--e->profundidad];
         if (b.tag || a.tag) return 0;
@@ -3908,11 +4011,18 @@ static int aot_instr_3(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         if (e->profundidad < 1) return 0;
         AotVal a = e->pila[--e->profundidad];
         if (a.tag) return 0;
-        aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
-        aot_neg(&e->b);
         int slot = f->n_slots + e->n_temps++;
-        aot_mov_mr(&e->b, AOT_DISP(slot), 0);
-        e->pila[e->profundidad].slot = slot; e->pila[e->profundidad].tag = 0;
+        if (e->flotante) {
+            aot_movsd_xm(&e->b, 0, AOT_DISP(a.slot));   /* xmm0 = valor */
+            aot_movsd_x0_x1(&e->b);                     /* xmm1 = valor */
+            aot_carga_dbl(&e->b, 0xBFF0000000000000ULL); /* xmm0 = -1.0 */
+            aot_b1(&e->b, 0xF2); aot_b1(&e->b, 0x0F); aot_b1(&e->b, 0x59); aot_b1(&e->b, 0xC1); /* mulsd xmm0,xmm1 */
+            aot_movsd_mx(&e->b, AOT_DISP(slot), 0);
+        } else {
+            aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
+            aot_neg(&e->b);
+            aot_mov_mr(&e->b, AOT_DISP(slot), 0);
+        }        e->pila[e->profundidad].slot = slot; e->pila[e->profundidad].tag = 0;
         e->profundidad++;
         return 1;
     }
@@ -3920,11 +4030,20 @@ static int aot_instr_3(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         if (e->profundidad < 1) return 0;
         AotVal a = e->pila[--e->profundidad];
         if (!a.tag) { aot_nuevo_imm(e, 0); return 1; } /* no entero = falso */
-        aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
-        aot_test_rax(&e->b);
-        aot_setcc(&e->b, 4); /* sete */
+        if (e->flotante) {
+            aot_movsd_xm(&e->b, 0, AOT_DISP(a.slot));
+            aot_pxor_x1(&e->b);              /* xmm1 = 0.0 */
+            aot_ucomisd_x0x1(&e->b);         /* valor vs 0.0 */
+            aot_setcc(&e->b, 4); /* sete */
+            aot_cvt_si2sd(&e->b);            /* 0.0 / 1.0 */
+        } else {
+            aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
+            aot_test_rax(&e->b);
+            aot_setcc(&e->b, 4); /* sete */
+        }
         int slot = f->n_slots + e->n_temps++;
-        aot_mov_mr(&e->b, AOT_DISP(slot), 0);
+        if (e->flotante) aot_movsd_mx(&e->b, AOT_DISP(slot), 0);
+        else aot_mov_mr(&e->b, AOT_DISP(slot), 0);
         e->pila[e->profundidad].slot = slot; e->pila[e->profundidad].tag = 1;
         e->profundidad++;
         return 1;
@@ -3934,16 +4053,25 @@ static int aot_instr_3(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         if (e->profundidad < 2) return 0;
         AotVal b = e->pila[--e->profundidad], a = e->pila[--e->profundidad];
         if (b.tag || a.tag) return 0;
-        aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
-        aot_cmp_rm(&e->b, 0, AOT_DISP(b.slot));
-        aot_setcc(&e->b, ccx[op - 26]);
         int slot = f->n_slots + e->n_temps++;
-        aot_mov_mr(&e->b, AOT_DISP(slot), 0);
+        if (e->flotante) {
+            aot_movsd_xm(&e->b, 0, AOT_DISP(a.slot));
+            aot_ucomisd_xm(&e->b, 0, AOT_DISP(b.slot));
+            aot_setcc(&e->b, ccx[op - 26]);
+            aot_cvt_si2sd(&e->b);
+            aot_movsd_mx(&e->b, AOT_DISP(slot), 0);
+        } else {
+            aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
+            aot_cmp_rm(&e->b, 0, AOT_DISP(b.slot));
+            aot_setcc(&e->b, ccx[op - 26]);
+            aot_mov_mr(&e->b, AOT_DISP(slot), 0);
+        }
         e->pila[e->profundidad].slot = slot; e->pila[e->profundidad].tag = 1;
         e->profundidad++;
         return 1;
     }
     case 70: { /* LOCAL_MENOS_CONST: u32 slot, i32 c */
+        if (e->flotante) return 0;
         uint32_t slot = f->codigo[pc + 1];
         if (slot >= f->n_slots) return 0;
         aot_mov_rm(&e->b, 0, AOT_DISP((int)slot));
@@ -3963,9 +4091,14 @@ static int aot_instr_3(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         if (e->profundidad < 2) return 0;
         AotVal b = e->pila[--e->profundidad], a = e->pila[--e->profundidad];
         if (b.tag || a.tag) return 0;
-        aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
-        aot_cmp_rm(&e->b, 0, AOT_DISP(b.slot));
         int32_t rel = (int32_t)f->codigo[pc + 1];
+        if (e->flotante) {
+            aot_movsd_xm(&e->b, 0, AOT_DISP(a.slot));
+            aot_ucomisd_xm(&e->b, 0, AOT_DISP(b.slot));
+        } else {
+            aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
+            aot_cmp_rm(&e->b, 0, AOT_DISP(b.slot));
+        }
         aot_rama(e, jccx[op - 71], pc + 2 + (uint32_t)rel);
         return 2;
     }
@@ -3978,7 +4111,12 @@ static int aot_instr_3(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         if (e->profundidad < 1) return 0;
         AotVal a = e->pila[--e->profundidad];
         int32_t rel = (int32_t)f->codigo[pc + 1];
-        if (!a.tag) return 2; /* nunca salta */
+        if (!a.tag) return 2; /* nunca salta (un número es verdadero) */
+        if (e->flotante) {
+            aot_movsd_xm(&e->b, 0, AOT_DISP(a.slot));
+            aot_pxor_x1(&e->b);
+            aot_ucomisd_x0x1(&e->b);
+        }
         aot_rama(e, 4, pc + 2 + (uint32_t)rel);
         return 2;
     }
@@ -3987,9 +4125,14 @@ static int aot_instr_3(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         int32_t rel = (int32_t)f->codigo[pc + 1];
         uint32_t destino = pc + 2 + (uint32_t)rel;
         if (!e->pila[e->profundidad - 1].tag) {
-            /* entero: siempre verdadero */
+            /* número: siempre verdadero */
             if (op == 35) aot_rama(e, -1, destino);
             return 2;
+        }
+        if (e->flotante) {
+            aot_movsd_xm(&e->b, 0, AOT_DISP(e->pila[e->profundidad - 1].slot));
+            aot_pxor_x1(&e->b);
+            aot_ucomisd_x0x1(&e->b);
         }
         aot_rama(e, op == 34 ? 4 : 5, destino);
         return 2;
@@ -3998,7 +4141,8 @@ static int aot_instr_3(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         if (e->profundidad < 1) return 0;
         AotVal a = e->pila[--e->profundidad];
         if (a.tag) return 0; /* devolver bool rompería la paridad */
-        aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
+        if (e->flotante) aot_movsd_xm(&e->b, 0, AOT_DISP(a.slot));
+        else aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
         aot_rama(e, -1, AOT_ETQ_EPI);
         return 1;
     }
@@ -4016,18 +4160,28 @@ static int aot_instr_3(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         if (callee->aridad != argc) return 0;
         if (e->profundidad < (int)argc) return 0;
         static const int regs[3] = {7, 6, 2}; /* rdi rsi rdx */
+        static const int xregs[3] = {0, 1, 2}; /* xmm0 xmm1 xmm2 */
         for (uint32_t i = 0; i < argc; i++) {
             AotVal a = e->pila[e->profundidad - (int)argc + (int)i];
             if (a.tag) return 0;
-            aot_mov_rm(&e->b, regs[i], AOT_DISP(a.slot));
+            if (e->flotante) aot_movsd_xm(&e->b, xregs[i], AOT_DISP(a.slot));
+            else aot_mov_rm(&e->b, regs[i], AOT_DISP(a.slot));
         }
         e->profundidad -= (int)argc;
         aot_llamo(e, (uint32_t)fdx);
-        /* ¿centinela de desborde (rax == r15)? */
-        aot_b1(&e->b, 0x4C); aot_b1(&e->b, 0x39); aot_b1(&e->b, 0xF8); /* cmp rax,r15 */
-        aot_rama(e, 4, AOT_ETQ_SENT);
         int slot = f->n_slots + e->n_temps++;
-        aot_mov_mr(&e->b, AOT_DISP(slot), 0);
+        if (e->flotante) {
+            /* ¿centinela flotante? (bits de xmm0 == r15) */
+            aot_movq_x_rax(&e->b);
+            aot_b1(&e->b, 0x4C); aot_b1(&e->b, 0x39); aot_b1(&e->b, 0xF8); /* cmp rax,r15 */
+            aot_rama(e, 4, AOT_ETQ_SENT);
+            aot_movsd_mx(&e->b, AOT_DISP(slot), 0);
+        } else {
+            /* ¿centinela de desborde (rax == r15)? */
+            aot_b1(&e->b, 0x4C); aot_b1(&e->b, 0x39); aot_b1(&e->b, 0xF8); /* cmp rax,r15 */
+            aot_rama(e, 4, AOT_ETQ_SENT);
+            aot_mov_mr(&e->b, AOT_DISP(slot), 0);
+        }
         e->pila[e->profundidad].slot = slot; e->pila[e->profundidad].tag = 0;
         e->profundidad++;
         return 3;
@@ -4057,7 +4211,20 @@ static int aot_tam_instr(Funcion *f, uint32_t pc) {
     return AOT_TAM[op];
 }
 
-static int op_apoyo(int op) {
+static int op_apoyo(int op, int flotante) {
+    if (flotante) {
+        switch (op) {
+        case 1: case 2: /* CONST_I / CONST_D */
+        case 7: case 77: case 8: case 78: case 16: case 17:
+        case 18: case 19: case 20: case 21: /* DIV sí; MOD no */
+        case 24: case 25:
+        case 26: case 27: case 28: case 29: case 30: case 31:
+        case 32: case 33: case 34: case 35: case 38: case 49: case 79:
+        case 71: case 72: case 73: case 74: case 75: case 76:
+            return 1;
+        }
+        return 0;
+    }
     switch (op) {
     case 1: case 7: case 77: case 8: case 78: case 16: case 17:
     case 18: case 19: case 20: case 22: case 24: case 25:
@@ -4069,7 +4236,23 @@ static int op_apoyo(int op) {
     return 0;
 }
 
-static void aot_escanear(Funcion *f, AotScan *s) {
+/* ¿alguna función usa '/' o un literal decimal? Un solo modo por programa,
+ * como _necesita_flotante de jp/nativo.py */
+static int aot_necesita_flotante(VM *v) {
+    for (uint32_t i = 0; i < v->total_funciones; i++) {
+        Funcion *f = &v->funciones[i];
+        for (uint32_t pc = 0; pc + 2 < f->largo_codigo;) {
+            int tam = aot_tam_instr(f, pc);
+            if (!tam) break;
+            int op = (int)(f->codigo[pc] & 0xFF);
+            if (op == 21 || op == 2) return 1; /* DIV o CONST_D */
+            pc += (uint32_t)tam;
+        }
+    }
+    return 0;
+}
+
+static void aot_escanear(Funcion *f, AotScan *s, int flotante) {
     uint32_t L = f->largo_codigo;
     s->alcanzado = (uint8_t *)calloc(L ? L : 1, 1);
     s->es_rama = (uint8_t *)calloc(L ? L : 1, 1);
@@ -4120,7 +4303,7 @@ static void aot_escanear(Funcion *f, AotScan *s) {
     if (s->califica)
         for (int i = 0; i < s->n_lista; i++) {
             int op = (int)(f->codigo[s->lista[i]] & 0xFF);
-            if (!op_apoyo(op)) { s->califica = 0; break; }
+            if (!op_apoyo(op, flotante)) { s->califica = 0; break; }
         }
 }
 
@@ -4170,12 +4353,16 @@ static void aot_preparar(VM *v) {
         v->largo_aot = 0;
     }
     if (v->total_funciones == 0 || v->n_globales == 0) return;
-    for (uint32_t i = 0; i < v->total_funciones; i++) v->funciones[i].nativo = NULL;
+    int flotante = aot_necesita_flotante(v);
+    for (uint32_t i = 0; i < v->total_funciones; i++) {
+        v->funciones[i].nativo = NULL;
+        v->funciones[i].nativo_flotante = 0;
+    }
 
     AotScan *scans = (AotScan *)calloc(v->total_funciones, sizeof(AotScan));
     if (!scans) return;
     for (uint32_t i = 0; i < v->total_funciones; i++)
-        aot_escanear(&v->funciones[i], &scans[i]);
+        aot_escanear(&v->funciones[i], &scans[i], flotante);
 
     int32_t *mapa = aot_mapa_globales(v);
     if (!mapa) goto fin_scan;
@@ -4217,6 +4404,7 @@ static void aot_preparar(VM *v) {
         e.f = f;
         e.ok = 1;
         e.etq_okmod = -1;
+        e.flotante = flotante;
         int32_t *etq = (int32_t *)malloc(sizeof(int32_t) * (f->largo_codigo ? f->largo_codigo : 1));
         uint8_t *tag_local = (uint8_t *)calloc(f->n_slots ? f->n_slots : 1, 1);
         if (!etq || !tag_local) { free(etq); free(tag_local); free(e.b.d); continue; }
@@ -4226,10 +4414,14 @@ static void aot_preparar(VM *v) {
         aot_b1(&e.b, 0x48); aot_b1(&e.b, 0x89); aot_b1(&e.b, 0xE5);
         aot_b1(&e.b, 0x41); aot_b1(&e.b, 0x57);           /* push r15 */
         aot_b1(&e.b, 0x49); aot_b1(&e.b, 0xBF);           /* movabs r15, centinela */
-        aot_b8(&e.b, AOT_SENTINEL);
+        if (flotante) aot_b8(&e.b, (int64_t)AOT_SENT_F);
+        else aot_b8(&e.b, AOT_SENTINEL);
         static const int regs_arg[3] = {7, 6, 2};         /* rdi rsi rdx */
-        for (uint32_t a2 = 0; a2 < f->aridad && a2 < 3; a2++)
-            aot_mov_mr(&e.b, AOT_DISP((int)a2), regs_arg[a2]);
+        static const int xregs_arg[3] = {0, 1, 2};        /* xmm0 xmm1 xmm2 */
+        for (uint32_t a2 = 0; a2 < f->aridad && a2 < 3; a2++) {
+            if (flotante) aot_movsd_mx(&e.b, AOT_DISP((int)a2), xregs_arg[a2]);
+            else aot_mov_mr(&e.b, AOT_DISP((int)a2), regs_arg[a2]);
+        }
         aot_b1(&e.b, 0x48); aot_b1(&e.b, 0x81); aot_b1(&e.b, 0xEC); /* sub rsp, imm32 */
         aot_b4(&e.b, 8 * AOT_SLOTS_MAX + 16);
         aot_b1(&e.b, 0x31); aot_b1(&e.b, 0xC0);           /* xor eax, eax */
@@ -4246,7 +4438,8 @@ static void aot_preparar(VM *v) {
         }
         if (e.ok) {
             int32_t etq_sent = (int32_t)e.b.n;
-            aot_b1(&e.b, 0x4C); aot_b1(&e.b, 0x89); aot_b1(&e.b, 0xF8); /* mov rax,r15 */
+            if (flotante) aot_movq_x_r15(&e.b); /* xmm0 = centinela */
+            else { aot_b1(&e.b, 0x4C); aot_b1(&e.b, 0x89); aot_b1(&e.b, 0xF8); } /* mov rax,r15 */
             int32_t etq_ep = (int32_t)e.b.n;
             aot_b1(&e.b, 0x48); aot_b1(&e.b, 0x81); aot_b1(&e.b, 0xC4); /* add rsp */
             aot_b4(&e.b, 8 * AOT_SLOTS_MAX + 16);
@@ -4300,8 +4493,10 @@ static void aot_preparar(VM *v) {
             v->codigo_aot = (uint8_t *)cod;
             v->largo_aot = pagina;
             for (uint32_t i = 0; i < v->total_funciones; i++)
-                if (hecha[i])
+                if (hecha[i]) {
                     v->funciones[i].nativo = v->codigo_aot + bases[i];
+                    v->funciones[i].nativo_flotante = flotante;
+                }
 
         }
     }
@@ -4365,6 +4560,7 @@ static JP_Status preparar_programa(uint8_t *blob, size_t largo) {
         uint32_t nombre_idx = leer_u32(blob + pos); pos += 4;
         f->indice = i;
         f->nativo = NULL;
+        f->nativo_flotante = 0;
         f->nombre = vm->cadenas[nombre_idx];
         f->aridad = leer_u32(blob + pos); pos += 4;
         f->modulo = version >= 2 ? leer_u32(blob + pos) : 0;
@@ -4686,8 +4882,8 @@ static Valor llamar_valor(Valor callee, int argc, Valor *args) {
         error_en(0, "la función '%s' espera %u argumento(s), recibió %d",
                  f->nombre->datos, f->aridad, argc);
     {   /* camino AOT (F8 paso 3) desde C */
-        int64_t sal;
-        if (aot_intento(vm, f, argc, args, &sal)) return de_entero(sal);
+        Valor sal;
+        if (aot_intento(vm, f, argc, args, &sal)) return sal;
     }
     if (vm->marco - vm->marcos >= MARCOS_MAX - 1)
         error_en(0, "desbordamiento de pila (¿recursión infinita?)");
@@ -4988,10 +5184,28 @@ static Valor nativa_ordenar(VM *v, int argc, Valor *args) {
 /* -------------------------------------------------------- despachador */
 
 /* frontera VM→nativo (deopt por llamada): si la función tiene código AOT y
- * todos los argumentos son enteros, corre nativo; un desborde vuelve como
+ * los argumentos son del modo (enteros en modo entero; números en modo
+ * flotante), corre nativo; un desborde o un valor inesperado vuelve como
  * centinela y se re-ejecuta en el intérprete */
-static int aot_intento(VM *v, Funcion *f, int argc, Valor *args, int64_t *salida) {
+static int aot_intento(VM *v, Funcion *f, int argc, Valor *args, Valor *salida) {
     if (!f->nativo || argc != (int)f->aridad) return 0;
+    if (f->nativo_flotante) {
+        for (int i = 0; i < argc; i++)
+            if (!es_numero(args[i])) return 0; /* bool/texto/nulo -> intérprete */
+        double r = ((AotFnD)f->nativo)(
+            argc > 0 ? a_double(args[0]) : 0,
+            argc > 1 ? a_double(args[1]) : 0,
+            argc > 2 ? a_double(args[2]) : 0);
+        uint64_t bits;
+        memcpy(&bits, &r, 8);
+        if (bits == AOT_SENT_F) return 0; /* deopt: re-ejecutar en el intérprete */
+        /* paridad con JP: 5.0 se devuelve como entero 5 */
+        double lim = 9223372036854775808.0;
+        if (r == floor(r) && r >= -lim && r < lim) *salida = de_entero((int64_t)r);
+        else *salida = de_decimal(r);
+        (void)v;
+        return 1;
+    }
     for (int i = 0; i < argc; i++)
         if (args[i].etiqueta != T_INT) return 0;
     int64_t r = ((AotFn)f->nativo)(
@@ -5000,7 +5214,7 @@ static int aot_intento(VM *v, Funcion *f, int argc, Valor *args, int64_t *salida
         argc > 2 ? args[2].v.entero : 0);
     if (r == AOT_SENTINEL) return 0;
     (void)v;
-    *salida = r;
+    *salida = de_entero(r);
     return 1;
 }
 
@@ -5362,11 +5576,11 @@ L_LLAMAR_DIRECTO: {
                      f->nombre->datos, f->aridad, argc);
         }
         {   /* camino AOT (F8 paso 3): sin marco nuevo */
-            int64_t sal;
+            Valor sal;
             if (aot_intento(vm, f, (int)argc, vm->sp - argc, &sal)) {
                 ACTUALIZAR_IP();
                 vm->sp -= argc;
-                PUSH(de_entero(sal));
+                PUSH(sal);
                 SIGUIENTE();
             }
         }
@@ -5518,11 +5732,11 @@ cuerpo_llamada: {
                  f->nombre->datos, f->nombre->datos);
     }
     {   /* camino AOT (F8 paso 3) */
-        int64_t sal;
+        Valor sal;
         if (aot_intento(vm, f, (int)argc, vm->sp - argc, &sal)) {
             ACTUALIZAR_IP();
             vm->sp -= argc + 1;
-            PUSH(de_entero(sal));
+            PUSH(sal);
             SIGUIENTE();
         }
     }

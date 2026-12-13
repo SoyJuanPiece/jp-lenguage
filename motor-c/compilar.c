@@ -54,6 +54,12 @@ enum {
     OP_GET_LOCAL_E = 77,         /* palabra estrecha: (slot << 8) | opcode */
     OP_SET_LOCAL_E = 78,         /* palabra estrecha: (slot << 8) | opcode */
     OP_LLAMAR_DIRECTO = 79,      /* u32 gidx, u32 argc: args en pila; callee = global[gidx] */
+    OP_LC_IGUAL_F = 80,          /* u32 slot, i32 c, i32 rel: salta si !(base[slot] == c) */
+    OP_LC_DIF_F = 81,            /* u32 slot, i32 c, i32 rel */
+    OP_LC_MENOR_F = 82,          /* u32 slot, i32 c, i32 rel */
+    OP_LC_MAYOR_F = 83,          /* u32 slot, i32 c, i32 rel */
+    OP_LC_MENOR_IG_F = 84,       /* u32 slot, i32 c, i32 rel */
+    OP_LC_MAYOR_IG_F = 85,       /* u32 slot, i32 c, i32 rel */
 };
 
 #define VERSION_FORMATO 5
@@ -396,12 +402,47 @@ static int fusionar_resta_const(Funcion *f, int linea) {
     return 1;
 }
 
+/* 'local cmp const, salta': GET_LOCAL slot; CONST_I c; cmp; SALTO_FALSO ->
+ * LOCAL_CMP_*_F slot c rel. La comparación y el salto quedan fusionados.
+ * Devuelve la posición del hueco del relativo, o -1 si no fusionó. */
+static int fusionar_cmp_const_salto(Funcion *f, int linea) {
+    int n = f->n_palabras;
+    if (f->pc_comparacion != n - 1) return -1;
+    int op_cmp = f->palabras[n - 1];
+    if (op_cmp < OP_IGUAL || op_cmp > OP_MAYOR_IG) return -1;
+    if (n < 5 || f->palabras[n - 4] != OP_CONST_I) return -1;
+    long long cst = (long long)(unsigned)f->palabras[n - 3]
+                  | ((long long)(unsigned)f->palabras[n - 2] << 32);
+    if (cst < -2147483648LL || cst > 2147483647LL) return -1;
+    unsigned w = (unsigned)f->palabras[n - 5];
+    int pc, slot;
+    if ((w & 0xFF) == (unsigned)OP_GET_LOCAL_E) { pc = n - 5; slot = (int)(w >> 8); }
+    else if (n >= 7 && f->palabras[n - 6] == OP_GET_LOCAL) { pc = n - 6; slot = f->palabras[n - 5]; }
+    else return -1;
+    int fusion = 0;
+    switch (op_cmp) {
+        case OP_IGUAL: fusion = OP_LC_IGUAL_F; break;
+        case OP_DIF: fusion = OP_LC_DIF_F; break;
+        case OP_MENOR: fusion = OP_LC_MENOR_F; break;
+        case OP_MAYOR: fusion = OP_LC_MAYOR_F; break;
+        case OP_MENOR_IG: fusion = OP_LC_MENOR_IG_F; break;
+        case OP_MAYOR_IG: fusion = OP_LC_MAYOR_IG_F; break;
+    }
+    f->n_palabras = pc;
+    while (f->n_lineas > 0 && f->lineas_pc[f->n_lineas - 1] >= pc) f->n_lineas--;
+    f->pc_get_local = f->fin_get_local = f->pc_const_i = f->pc_comparacion = -1;
+    emitir_iii(f, fusion, slot, (int)cst, 0, linea);
+    return f->n_palabras - 1;
+}
+
 /* Comparación + salto falso: si lo último emitido fue una comparación,
  * la reescribe a su variante _SF y reserva la palabra del relativo.
  * Devuelve la posición del hueco (igual que emitir_salto). */
 static int salto_falso_opt(Funcion *f, int linea) {
     int n = f->n_palabras;
     if (f->pc_comparacion == n - 1) {
+        int hueco = fusionar_cmp_const_salto(f, linea);
+        if (hueco >= 0) return hueco;
         int fusion = 0;
         switch (f->palabras[n - 1]) {
             case OP_IGUAL: fusion = OP_IGUAL_SF; break;

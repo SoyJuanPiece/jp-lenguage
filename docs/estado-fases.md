@@ -24,9 +24,18 @@
     en la pila como raíces.
   - NaN-boxing descartado: con int64 completo es imposible en 8 bytes
     (dobles + int64 + punteros > 2^64 patrones); los tests usan 10^18.
-  - Medición contra C -O2 (fib(35), mediana de 12 pares): C 22 ms,
-    jpvm 84 ms (~3.8x con arranque de 9 ms incluido; ~3.4x sin él).
-    La puerta pide 3x: falta poco, el coste restante está en el bucle.
+  - Medición contra C -O2 (fib(35), mediana de 51 pares intercalados):
+    C ~24 ms, jpvm ~72 ms → **~3.0x, en la puerta**.
+  - Paso 6: dos optimizaciones del codegen AOT:
+    - Forwarding de cargas: si el valor está en rax (tienda adyacente al
+      mismo slot), la recarga se elimina; y la tienda de un temporal cuyo
+      único consumo se resolvió con rax es muerta y no se emite (tienda
+      diferida: se materializa solo antes de cualquier otra emisión; DUP y
+      los destinos de rama la fuerzan).
+    - Superinstrucciones LOCAL_CMP_*_F (opcodes 80-85): 'local cmp const,
+      salta' fusiona GET_LOCAL+CONST_I+comparación+SALTO_FALSO en una
+      instrucción; en el AOT es `cmp [slot], imm32` + salto. Emitida por los
+      dos compiladores (C y Python) con paridad .jpb verificada.
 - **F9** (v3.0): Interfaz y 2D vía SDL/FFI (opcional) — pendiente
 
 ## Estado del medidor (2026-12-11)

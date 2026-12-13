@@ -149,6 +149,12 @@ OP_MAYOR_IG_SF = 76            # i32 rel
 OP_GET_LOCAL_E = 77            # palabra estrecha: (slot << 8) | opcode
 OP_SET_LOCAL_E = 78            # palabra estrecha: (slot << 8) | opcode
 OP_LLAMAR_DIRECTO = 79         # u32 gidx, u32 argc: args en pila; callee = global[gidx]
+OP_LC_IGUAL_F = 80             # u32 slot, i32 c, i32 rel: salta si !(base[slot] == c)
+OP_LC_DIF_F = 81               # u32 slot, i32 c, i32 rel
+OP_LC_MENOR_F = 82             # u32 slot, i32 c, i32 rel
+OP_LC_MAYOR_F = 83             # u32 slot, i32 c, i32 rel
+OP_LC_MENOR_IG_F = 84          # u32 slot, i32 c, i32 rel
+OP_LC_MAYOR_IG_F = 85          # u32 slot, i32 c, i32 rel
 
 NOMBRES_OP = {
     OP_CONST_I: "CONST_I", OP_CONST_D: "CONST_D", OP_CONST_S: "CONST_S",
@@ -519,10 +525,49 @@ class _Funcion:
         self.emitir(op, 0, linea=linea)
         return len(self.palabras) - 1
 
+    def fusionar_cmp_const_salto(self, linea: int) -> int:
+        """'local cmp const, salta': GET_LOCAL slot; CONST_I c; cmp; SALTO_FALSO ->
+        LOCAL_CMP_*_F slot c rel. Devuelve la posición del hueco del relativo,
+        o -1 si el patrón no está."""
+        n = len(self.palabras)
+        if self.pc_comparacion != n - 1:
+            return -1
+        op_cmp = self.palabras[n - 1]
+        if not OP_IGUAL <= op_cmp <= OP_MAYOR_IG:
+            return -1
+        if n < 5 or self.palabras[n - 4] != OP_CONST_I:
+            return -1
+        cst = (self.palabras[n - 3] | (self.palabras[n - 2] << 32))
+        if cst >= 2**63:
+            cst -= 2**64
+        if not -2**31 <= cst < 2**31:
+            return -1
+        w = self.palabras[n - 5]
+        if (w & 0xFF) == OP_GET_LOCAL_E:
+            pc, slot = n - 5, w >> 8
+        elif n >= 7 and self.palabras[n - 6] == OP_GET_LOCAL:
+            pc, slot = n - 6, self.palabras[n - 5]
+        else:
+            return -1
+        fusion = {OP_IGUAL: OP_LC_IGUAL_F, OP_DIF: OP_LC_DIF_F,
+                  OP_MENOR: OP_LC_MENOR_F, OP_MAYOR: OP_LC_MAYOR_F,
+                  OP_MENOR_IG: OP_LC_MENOR_IG_F,
+                  OP_MAYOR_IG: OP_LC_MAYOR_IG_F}[op_cmp]
+        del self.palabras[pc:]
+        while self.lineas and self.lineas[-1][0] >= pc:
+            self.lineas.pop()
+        self.pc_get_local = self.fin_get_local = self.pc_const_i = -1
+        self.pc_comparacion = -1
+        self.emitir(fusion, slot, cst, 0, linea=linea)
+        return len(self.palabras) - 1
+
     def emitir_salto_falso_opt(self, linea: int) -> int:
         """Comparación + salto falso: si lo último emitido fue una comparación,
         la reescribe a su variante _SF y reserva la palabra del relativo."""
         n = len(self.palabras)
+        hueco = self.fusionar_cmp_const_salto(linea)
+        if hueco >= 0:
+            return hueco
         if self.pc_comparacion == n - 1:
             fusion = _SF_DE[self.palabras[n - 1]]
             self.palabras[n - 1] = fusion

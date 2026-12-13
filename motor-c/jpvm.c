@@ -3768,7 +3768,7 @@ typedef int64_t (*AotFn)(int64_t, int64_t, int64_t);
 typedef double (*AotFnD)(double, double, double);
 static int aot_intento(VM *v, Funcion *f, int argc, Valor *args, Valor *salida);
 
-typedef struct { uint8_t *d; size_t n, cap; } AotBuf;
+typedef struct { uint8_t *d; size_t n, cap; int32_t *flag_rax; int umbral_temp; } AotBuf;
 typedef struct { int32_t pos; uint32_t pc; } AotRama;      /* rama interna */
 typedef struct { int32_t pos; uint32_t funcion; } AotLlamo; /* call rel32 */
 typedef struct { int slot; int tag; } AotVal;               /* tag: 0 INT, 1 BOOL */
@@ -3786,11 +3786,28 @@ typedef struct {
     int32_t etq_okmod;     /* etiqueta interna del ajuste de MOD */
     int flotante;          /* 1 = modo flotante: todo son doubles */
     int ok;
+    int32_t rax_disp;      /* disp cuyo valor está en rax (forwarding de cargas) */
 } AotE;
+
+#define AOT_RAX_NO INT32_MIN /* ninguna: rax no respalda ningún slot */
 
 /* ---- emisor de bytes ---- */
 
+static void aot_b1(AotBuf *b, uint8_t x);
+static void aot_b4(AotBuf *b, int32_t v);
+/* cualquier emisión primero materializa la tienda diferida de rax, salvo
+ * mov_mr (que la crea) y mov_rm (que puede cancelarla) */
 static void aot_p(AotBuf *b, const void *datos, size_t n) {
+    if (b->flag_rax && *b->flag_rax != AOT_RAX_NO) {
+        int32_t d = *b->flag_rax;
+        *b->flag_rax = AOT_RAX_NO;
+        aot_b1(b, 0x48); aot_b1(b, 0x89);   /* mov QWORD [rbp+d], rax */
+        if (d >= -128 && d <= 127) {
+            aot_b1(b, (uint8_t)((1 << 6) | (0 << 3) | 5)); aot_b1(b, (uint8_t)d);
+        } else {
+            aot_b1(b, (uint8_t)((2 << 6) | (0 << 3) | 5)); aot_b4(b, d);
+        }
+    }
     if (b->n + n > b->cap) {
         b->cap = (b->n + n) * 2 + 256;
         b->d = (uint8_t *)realloc(b->d, b->cap);
@@ -3805,6 +3822,13 @@ static void aot_b8(AotBuf *b, int64_t v) { aot_p(b, &v, 8); }
 #define AOT_DISP(i) (-(8 * ((int)(i) + 2))) /* bajo el rbp y el r15 salvado */
 
 static void aot_mov_rm(AotBuf *b, int reg, int disp) {   /* reg <- [rbp+disp] */
+    if (b->flag_rax && *b->flag_rax == disp) {
+        /* el valor ya está en rax y su tienda quedó pendiente: como este es
+         * su único consumo, la tienda es muerta y se cancela */
+        *b->flag_rax = AOT_RAX_NO;
+        if (reg != 0) { aot_b1(b, 0x48); aot_b1(b, 0x89); aot_b1(b, (uint8_t)(0xC0 | reg)); }
+        return;
+    }
     aot_b1(b, 0x48); aot_b1(b, 0x8B);
     if (disp >= -128 && disp <= 127) {
         aot_b1(b, (uint8_t)((1 << 6) | ((reg & 7) << 3) | 5)); aot_b1(b, (uint8_t)disp);
@@ -3813,6 +3837,11 @@ static void aot_mov_rm(AotBuf *b, int reg, int disp) {   /* reg <- [rbp+disp] */
     }
 }
 static void aot_mov_mr(AotBuf *b, int disp, int reg) {   /* [rbp+disp] <- reg */
+    if (b->flag_rax && reg == 0) {
+        int slot = (-disp) / 8 - 2;
+        if (slot >= b->umbral_temp) { *b->flag_rax = disp; return; } /* temporal: tienda diferida */
+        *b->flag_rax = disp; /* local: tienda inmediata + rax la respalda */
+    }
     aot_b1(b, 0x48); aot_b1(b, 0x89);
     if (disp >= -128 && disp <= 127) {
         aot_b1(b, (uint8_t)((1 << 6) | ((reg & 7) << 3) | 5)); aot_b1(b, (uint8_t)disp);
@@ -3970,7 +3999,7 @@ static void aot_copiar_f(AotE *e, int tag) {
 }
 
 /* tamaños en palabras (opcode + operandos) */
-static const uint8_t AOT_TAM[80] = {
+static const uint8_t AOT_TAM[86] = {
     /* 0-6 */    1,3,3,2,1,1,1,
     /* 7-15 */   2,2,2,2,2,2,2,2,2,
     /* 16-17 */  1,1,
@@ -3991,7 +4020,8 @@ static const uint8_t AOT_TAM[80] = {
     /* 61 */     2,
     /* 62-64 */  3,4,2,
     /* 65-69 */  2,1,1,1,2,
-    /* 70-79 */  3,2,2,2,2,2,2,1,1,3
+    /* 70-79 */  3,2,2,2,2,2,2,1,1,3,
+    /* 80-85 */  4,4,4,4,4,4
 };
 
 /* emite la instrucción en pc; devuelve palabras consumidas o 0 = descalifica */
@@ -4062,8 +4092,10 @@ static int aot_instr_2(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         if (e->profundidad < 1) return 0;
         e->profundidad--;
         return 1;
-    case 17: { /* DUP */
+    case 17: { /* DUP: el slot pasa a tener dos consumidores */
         if (e->profundidad < 1 || e->profundidad >= AOT_PILA_MAX) return 0;
+        uint8_t cero = 0;
+        aot_p(&e->b, &cero, 0); /* materializa la tienda diferida */
         e->pila[e->profundidad] = e->pila[e->profundidad - 1];
         e->profundidad++;
         return 1;
@@ -4079,6 +4111,12 @@ static int aot_instr_2(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
             else if (op == 19) aot_arit_xm(&e->b, 0x5C, 0, AOT_DISP(b.slot));
             else aot_arit_xm(&e->b, 0x59, 0, AOT_DISP(b.slot));
             aot_movsd_mx(&e->b, AOT_DISP(slot), 0);
+        } else if ((op == 18 || op == 20) && /* + y * conmutan */
+                   e->b.flag_rax && *e->b.flag_rax == AOT_DISP(b.slot)) {
+            /* b ya está en rax (lo dejó la tienda previa): operar sin recargar */
+            aot_arit_rm(&e->b, op == 18 ? 0x03 : 0xFAF, 0, AOT_DISP(a.slot));
+            aot_rama(e, 0, AOT_ETQ_SENT); /* jo */
+            aot_mov_mr(&e->b, AOT_DISP(slot), 0);
         } else {
             aot_mov_rm(&e->b, 0, AOT_DISP(a.slot));
             if (op == 18) aot_arit_rm(&e->b, 0x03, 0, AOT_DISP(b.slot));
@@ -4321,6 +4359,23 @@ static int aot_instr_3(AotE *e, VM *v, int32_t *mapa_glob, uint8_t *tag_local, i
         e->profundidad++;
         return 3;
     }
+    case 80: case 81: case 82: case 83: case 84: case 85: {
+        /* local cmp const, salta: solo modo entero y con el slot sabido int */
+        if (e->flotante) return 0;
+        uint32_t slot = f->codigo[pc + 1];
+        if (slot >= f->n_slots) return 0;
+        if (!(slot < f->aridad || ((tag_local[slot] & 2) && !(tag_local[slot] & 1))))
+            return 0; /* podría no ser un entero: al intérprete */
+        int32_t cst = (int32_t)f->codigo[pc + 2];
+        int32_t rel = (int32_t)f->codigo[pc + 3];
+        static const int jccx_lc[6] = {5, 4, 0xD, 0xE, 0xF, 0xC}; /* salta si falso */
+        aot_b1(&e->b, 0x48); aot_b1(&e->b, 0x81);
+        aot_b1(&e->b, 0xBD);                 /* cmp qword [rbp+disp], imm32 */
+        aot_b4(&e->b, AOT_DISP((int)slot));
+        aot_b4(&e->b, cst);
+        aot_rama(e, jccx_lc[op - 80], pc + 4 + (uint32_t)rel);
+        return 4;
+    }
     default:
         (void)tag_local;
         return 0;
@@ -4342,7 +4397,7 @@ typedef struct {
 static int aot_tam_instr(Funcion *f, uint32_t pc) {
     uint32_t w = f->codigo[pc];
     int op = (int)(w & 0xFF);
-    if (op >= 80) return 0;
+    if (op >= 86) return 0;
     return AOT_TAM[op];
 }
 
@@ -4366,6 +4421,7 @@ static int op_apoyo(int op, int flotante) {
     case 26: case 27: case 28: case 29: case 30: case 31:
     case 32: case 33: case 34: case 35: case 38: case 49: case 79:
     case 70: case 71: case 72: case 73: case 74: case 75: case 76:
+    case 80: case 81: case 82: case 83: case 84: case 85:
         return 1;
     }
     return 0;
@@ -4419,6 +4475,13 @@ static void aot_escanear(Funcion *f, AotScan *s, int flotante) {
             (op >= 71 && op <= 76)) {
             int32_t rel = (int32_t)f->codigo[pc + 1];
             uint32_t destino = pc + 2 + (uint32_t)rel;
+            if (destino >= L || !(s->es_rama[destino] & 1)) { s->califica = 0; break; }
+            s->es_rama[destino] |= 2;
+            if (!(s->alcanzado[destino] & 1)) pend[np++] = destino;
+        }
+        if (op >= 80 && op <= 85) { /* local cmp const, salta: rel en pc+3 */
+            int32_t rel = (int32_t)f->codigo[pc + 3];
+            uint32_t destino = pc + 4 + (uint32_t)rel;
             if (destino >= L || !(s->es_rama[destino] & 1)) { s->califica = 0; break; }
             s->es_rama[destino] |= 2;
             if (!(s->alcanzado[destino] & 1)) pend[np++] = destino;
@@ -4537,6 +4600,9 @@ static void aot_preparar(VM *v) {
         AotE e;
         memset(&e, 0, sizeof e);
         e.f = f;
+        e.rax_disp = AOT_RAX_NO;
+        e.b.flag_rax = &e.rax_disp;
+        e.b.umbral_temp = (int)f->n_slots;
         e.ok = 1;
         e.etq_okmod = -1;
         e.flotante = flotante;
@@ -4559,14 +4625,17 @@ static void aot_preparar(VM *v) {
         }
         aot_b1(&e.b, 0x48); aot_b1(&e.b, 0x81); aot_b1(&e.b, 0xEC); /* sub rsp, imm32 */
         aot_b4(&e.b, 8 * AOT_SLOTS_MAX + 16);
-        aot_b1(&e.b, 0x31); aot_b1(&e.b, 0xC0);           /* xor eax, eax */
-        for (uint32_t s2 = f->aridad; s2 < f->n_slots; s2++)
-            aot_mov_mr(&e.b, AOT_DISP((int)s2), 0);
+        if (f->aridad < f->n_slots) {
+            aot_b1(&e.b, 0x31); aot_b1(&e.b, 0xC0);       /* xor eax, eax */
+            for (uint32_t s2 = f->aridad; s2 < f->n_slots; s2++)
+                aot_mov_mr(&e.b, AOT_DISP((int)s2), 0);
+        }
         /* cuerpo (solo instrucciones alcanzables) */
         for (int k = 0; k < scans[i].n_lista && e.ok; k++) {
             uint32_t pc = scans[i].lista[k];
             if (scans[i].es_rama[pc] & 2) {
                 if (e.profundidad != 0) { e.ok = 0; break; } /* valor cruza una rama */
+                { uint8_t cero = 0; aot_p(&e.b, &cero, 0); } /* materializa la tienda diferida */
                 etq[pc] = (int32_t)e.b.n;
             }
             if (!aot_instr(&e, v, mapa, tag_local, pc)) { e.ok = 0; break; }
@@ -5379,8 +5448,10 @@ static void bucle_interno(uint32_t pc_inicio) {   /* el bucle real; el envoltori
         &&L_LOCAL_MENOS_CONST, &&L_IGUAL_SF, &&L_DIF_SF, &&L_MENOR_SF,
         &&L_MAYOR_SF, &&L_MENOR_IG_SF, &&L_MAYOR_IG_SF,
         &&L_GET_LOCAL_E, &&L_SET_LOCAL_E, &&L_LLAMAR_DIRECTO,
+        &&L_LC_IGUAL_F, &&L_LC_DIF_F, &&L_LC_MENOR_F, &&L_LC_MAYOR_F,
+        &&L_LC_MENOR_IG_F, &&L_LC_MAYOR_IG_F,
         /* el despacho enmascara con 0xFF: el resto son opcodes inválidos */
-        [80 ... 255] = &&L_OP_INVALIDO,
+        [86 ... 255] = &&L_OP_INVALIDO,
     };
 
     #define PUSH(v) (*vm->sp++ = (v))
@@ -5650,6 +5721,37 @@ L_MAYOR_SF: SALTO_COMPARACION_SF(>, ">")
 L_MENOR_IG_SF: SALTO_COMPARACION_SF(<=, "<=")
 L_MAYOR_IG_SF: SALTO_COMPARACION_SF(>=, ">=")
 #undef SALTO_COMPARACION_SF
+
+/* local cmp const, salta: base[slot] frente a una constante, salto si falso */
+#define LC_CONST_F(simbolo, expresion)                                                 \
+    {                                                                                  \
+        uint32_t slot = LEER_U32();                                                    \
+        int64_t cst = LEER_I32();                                                      \
+        int32_t relativo = LEER_I32();                                                 \
+        Valor a = base[slot];                                                          \
+        int verdad;                                                                    \
+        if (a.etiqueta == T_INT) {                                                     \
+            verdad = (a.v.entero simbolo cst);                                         \
+        } else {                                                                       \
+            Valor cb = de_entero(cst);                                                 \
+            if (expresion[0] == 'i') verdad = iguales(a, cb);                          \
+            else if (expresion[0] == 'd') verdad = !iguales(a, cb);                    \
+            else {                                                                     \
+                exigir_numeros(a, cb, expresion,                                       \
+                               (int)linea_de((uint32_t)(ip - marco->funcion->codigo) - 4)); \
+                verdad = (a_double(a) simbolo a_double(cb));                           \
+            }                                                                          \
+        }                                                                              \
+        if (!verdad) ip = ip + relativo;                                               \
+        SIGUIENTE();                                                                   \
+    }
+L_LC_IGUAL_F: LC_CONST_F(==, "igual")
+L_LC_DIF_F: LC_CONST_F(!=, "diferente")
+L_LC_MENOR_F: LC_CONST_F(<, "<")
+L_LC_MAYOR_F: LC_CONST_F(>, ">")
+L_LC_MENOR_IG_F: LC_CONST_F(<=, "<=")
+L_LC_MAYOR_IG_F: LC_CONST_F(>=, ">=")
+#undef LC_CONST_F
 L_OP_INVALIDO:
     ACTUALIZAR_IP();
     error_en(0, "opcode inválido: %u", (unsigned)ip[-1]);

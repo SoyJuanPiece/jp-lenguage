@@ -12,9 +12,22 @@
 - **F6** (v2.0): Paquetes — versiones (`paquete@1.2.3`, etiquetas de GitHub) y `jp.lock` con hashes; falta registro remoto y binarios precompilados
 - **F7** (v2.1): SQLite via FFI ✅ — bignums y decimal pendientes
 
-## Pendientes (actualizado)
-- **F8** (v2.2): Rendimiento (AOT, GC generacional) — fib(35) sigue ~45x del C -O2, el límite de la puerta es 3x
-- **F9** (v3.0): Interfaz y 2D vía SDL/FFI (opcional)
+## En curso (actualizado 2026-12-13)
+- **F8** (v2.2): Rendimiento — avances del plan 8:
+  - Paso 1-3b: superinstrucciones, LLAMAR_DIRECTO con caché inline, AOT por
+    función en C con deopt y modo flotante.
+  - Paso 4: GC generacional (minor 1 MB, mayor 8 MB, barrera de escritura en
+    los 15 sitios que escriben valores). fib(35): 877 ms → ~84-92 ms.
+  - Paso 5: gatillo de GC en `nuevo_texto_largo` (el texto es la asignación
+    más común) y auditoría de nativas: los objetos construidos por partes
+    (separar, json, csv, regex, servidor HTTP, iteración de texto) se apoyan
+    en la pila como raíces.
+  - NaN-boxing descartado: con int64 completo es imposible en 8 bytes
+    (dobles + int64 + punteros > 2^64 patrones); los tests usan 10^18.
+  - Medición contra C -O2 (fib(35), mediana de 12 pares): C 22 ms,
+    jpvm 84 ms (~3.8x con arranque de 9 ms incluido; ~3.4x sin él).
+    La puerta pide 3x: falta poco, el coste restante está en el bucle.
+- **F9** (v3.0): Interfaz y 2D vía SDL/FFI (opcional) — pendiente
 
 ## Estado del medidor (2026-12-11)
 `python herramientas/cobertura.py` → **9/11 dominios cubiertos**. Los dos que

@@ -651,7 +651,14 @@ static void barrera_escritura(Obj *contenedor) {
     vm->recordados[vm->n_recordados++] = contenedor;
 }
 
+static void quizas_recolectar(void); /* adelante: definido con el GC */
+
 static Texto *nuevo_texto_largo(const char *datos, uint32_t largo) {
+    /* F8 paso 5: el texto es la asignación más común, así que aquí también
+     * se revisa el umbral (antes solo L_LISTA/L_RANGO/L_DICT lo hacían).
+     * Los sitios que construyen un objeto por partes lo apoyan en la pila
+     * para que sobreviva a esta recolección. */
+    quizas_recolectar();
     Texto *t = nuevo_objeto(sizeof(Texto), O_TEXTO);
     t->largo = largo;
     t->datos = memoria(largo + 1);
@@ -824,8 +831,11 @@ static Nativa *metodo_de_valor(Valor receptor, Texto *nombre) {
 }
 
 static Valor de_ligada(Nativa *nativa, Valor receptor) {
+    *vm->sp++ = receptor; /* apoyado en la pila: raíz del GC */
+    Texto *nombre = nuevo_texto_largo(nativa->nombre, (uint32_t)strlen(nativa->nombre));
+    vm->sp--;
     Ligada *lig = nuevo_objeto(sizeof(Ligada), O_LIGADA);
-    lig->nombre = nuevo_texto_largo(nativa->nombre, (uint32_t)strlen(nativa->nombre));
+    lig->nombre = nombre;
     lig->receptor = receptor;
     return de_objeto((Obj *)lig);
 }
@@ -1764,12 +1774,14 @@ static Valor nativa_resumen(VM *v, int argc, Valor *args) {
     double mediana = l->largo % 2 ? valores[m] : (valores[m - 1] + valores[m]) / 2.0;
     free(valores);
     Dicto *d = nuevo_dicto();
+    *vm->sp++ = de_objeto((Obj *)d); /* apoyado en la pila: raíz del GC */
     dicto_poner(d, nuevo_texto("n"), de_entero((int64_t)l->largo));
     dicto_poner(d, nuevo_texto("promedio"), de_decimal(media));
     dicto_poner(d, nuevo_texto("mediana"), de_decimal(mediana));
     dicto_poner(d, nuevo_texto("minimo"), de_decimal(minimo));
     dicto_poner(d, nuevo_texto("maximo"), de_decimal(maximo));
     dicto_poner(d, nuevo_texto("desviacion"), de_decimal(sqrt(cuadrados / (double)l->largo)));
+    vm->sp--;
     return de_objeto((Obj *)d);
 }
 
@@ -2430,6 +2442,7 @@ static Valor nativa_separar(VM *v, int argc, Valor *args) {
         error_en(0, "separar() espera una cadena");
     Texto *t = (Texto *)args[0].v.obj;
     Lista *l = nueva_lista(8);
+    *vm->sp++ = de_lista(l); /* apoyado en la pila: raíz del GC */
     if (argc < 2) {
         /* split() de Python: sin separador, corta por espacios y descarta vacíos */
         uint32_t i = 0;
@@ -2440,6 +2453,7 @@ static Valor nativa_separar(VM *v, int argc, Valor *args) {
             if (i > inicio)
                 lista_agregar(l, de_texto(nuevo_texto_largo(t->datos + inicio, i - inicio)));
         }
+        vm->sp--;
         return de_lista(l);
     }
     if (args[1].etiqueta != T_OBJ || args[1].v.obj->tipo != O_TEXTO)
@@ -2448,6 +2462,7 @@ static Valor nativa_separar(VM *v, int argc, Valor *args) {
     if (sep->largo == 0) {
         for (uint32_t i = 0; i < t->largo; i++)
             lista_agregar(l, de_texto(nuevo_texto_largo(t->datos + i, 1)));
+        vm->sp--;
         return de_lista(l);
     }
     uint32_t inicio = 0;
@@ -2465,6 +2480,7 @@ static Valor nativa_separar(VM *v, int argc, Valor *args) {
         lista_agregar(l, de_texto(nuevo_texto_largo(t->datos + inicio, (uint32_t)encontrado - inicio)));
         inicio = (uint32_t)encontrado + sep->largo;
     }
+    vm->sp--;
     return de_lista(l);
 }
 
@@ -2782,11 +2798,13 @@ static Valor nativa_lista_archivos(VM *v, int argc, Valor *args) {
     closedir(carpeta);
     qsort(entradas, cantidad, sizeof(struct dirent *), comparar_entradas);
     Lista *l = nueva_lista(cantidad ? (uint32_t)cantidad : 1);
+    *vm->sp++ = de_lista(l); /* apoyado en la pila: raíz del GC */
     for (size_t i = 0; i < cantidad; i++) {
         lista_agregar(l, de_texto(nuevo_texto(entradas[i]->d_name)));
         free(entradas[i]);
     }
     free(entradas);
+    vm->sp--;
     return de_lista(l);
 }
 
@@ -2861,8 +2879,9 @@ static Valor json_valor(Json *j) {
     if (c == '{') {
         j->pos++;
         Dicto *d = nuevo_dicto();
+        *vm->sp++ = de_objeto((Obj *)d); /* apoyado en la pila: raíz del GC */
         json_saltar(j);
-        if (j->pos < j->texto->largo && j->texto->datos[j->pos] == '}') { j->pos++; return de_objeto((Obj *)d); }
+        if (j->pos < j->texto->largo && j->texto->datos[j->pos] == '}') { j->pos++; vm->sp--; return de_objeto((Obj *)d); }
         for (;;) {
             Valor clave = json_cadena(j);
             json_exigir(j, ':');
@@ -2870,19 +2889,22 @@ static Valor json_valor(Json *j) {
             json_saltar(j);
             if (j->pos < j->texto->largo && j->texto->datos[j->pos] == ',') { j->pos++; continue; }
             json_exigir(j, '}');
+            vm->sp--;
             return de_objeto((Obj *)d);
         }
     }
     if (c == '[') {
         j->pos++;
         Lista *l = nueva_lista(8);
+        *vm->sp++ = de_lista(l); /* apoyado en la pila: raíz del GC */
         json_saltar(j);
-        if (j->pos < j->texto->largo && j->texto->datos[j->pos] == ']') { j->pos++; return de_lista(l); }
+        if (j->pos < j->texto->largo && j->texto->datos[j->pos] == ']') { j->pos++; vm->sp--; return de_lista(l); }
         for (;;) {
             lista_agregar(l, json_valor(j));
             json_saltar(j);
             if (j->pos < j->texto->largo && j->texto->datos[j->pos] == ',') { j->pos++; continue; }
             json_exigir(j, ']');
+            vm->sp--;
             return de_lista(l);
         }
     }
@@ -3045,8 +3067,10 @@ static Valor nativa_argumentos(VM *v, int argc, Valor *args) {
     (void)argc;
     (void)args;
     Lista *l = nueva_lista(8);
+    *vm->sp++ = de_lista(l); /* apoyado en la pila: raíz del GC */
     for (int i = 0; i < v->n_args_programa; i++)
         lista_agregar(l, de_texto(nuevo_texto_largo(v->args_programa[i], (uint32_t)strlen(v->args_programa[i]))));
+    vm->sp--;
     return de_lista(l);
 }
 
@@ -4831,6 +4855,8 @@ static Lista *secuencia_para(Valor v, const char *nombre) {
     if (v.etiqueta == T_OBJ && v.v.obj->tipo == O_TEXTO) {
         Texto *texto = (Texto *)v.v.obj;
         Lista *copia = nueva_lista(8);
+        *vm->sp++ = v; /* apoyados en la pila: raíz del GC (texto y copia) */
+        *vm->sp++ = de_lista(copia);
         uint32_t i = 0;
         while (i < texto->largo) {
             uint32_t inicio = i;
@@ -4838,6 +4864,7 @@ static Lista *secuencia_para(Valor v, const char *nombre) {
             while (i < texto->largo && ((unsigned char)texto->datos[i] & 0xC0) == 0x80) i += 1;
             lista_agregar(copia, de_texto(nuevo_texto_largo(texto->datos + inicio, i - inicio)));
         }
+        vm->sp -= 2;
         return copia;
     }
     if (v.etiqueta == T_OBJ && v.v.obj->tipo == O_DICTO) {
@@ -6020,7 +6047,10 @@ L_INDICE: {
         if (i < 0 || i >= (int64_t)caracteres)
             error_en(linea, "índice fuera de rango: %lld (cadena de %u caracteres)", (long long)i, caracteres);
         uint32_t desde = utf8_byte_de(t->datos, t->largo, (uint32_t)i);
-        PUSH(de_texto(nuevo_texto_largo(t->datos + desde, utf8_ancho((unsigned char)t->datos[desde]))));
+        *vm->sp++ = objeto; /* apoyado en la pila: raíz del GC (t se usa tras asignar) */
+        Valor letra = de_texto(nuevo_texto_largo(t->datos + desde, utf8_ancho((unsigned char)t->datos[desde])));
+        vm->sp--;
+        PUSH(letra);
         SIGUIENTE();
     }
     if (objeto.etiqueta == T_OBJ && objeto.v.obj->tipo == O_INSTANCIA) {
@@ -6191,15 +6221,19 @@ L_DICT: {
 }
 L_ITER_INIT: {
     uint32_t slot = LEER_U32();
-    Valor iterable = POP();
+    Valor iterable = vm->sp[-1]; /* se mira sin quitar: raíz del GC mientras
+                                  * se construye la copia (puede asignar) */
     Lista *l = NULL;
     Dicto *dicto_origen = NULL;
     Generador *gen_iter = NULL;
+    int copia_apoyada = 0;
     if (iterable.etiqueta == T_OBJ && iterable.v.obj->tipo == O_LISTA) {
         l = (Lista *)iterable.v.obj;
     } else if (iterable.etiqueta == T_OBJ && iterable.v.obj->tipo == O_TEXTO) {
         Texto *t = (Texto *)iterable.v.obj;
         l = nueva_lista(t->largo ? t->largo : 1);
+        *vm->sp++ = de_lista(l); /* apoyado en la pila: raíz del GC */
+        copia_apoyada = 1;
         for (uint32_t i = 0; i < t->largo;) {
             uint32_t ancho = utf8_ancho((unsigned char)t->datos[i]);
             if (i + ancho > t->largo) ancho = t->largo - i;
@@ -6228,6 +6262,8 @@ L_ITER_INIT: {
         error_en((int)linea_de((uint32_t)(ip - marco->funcion->codigo) - 1),
                  "'para ... en' espera una lista, cadena, diccionario o número, no '%s'", texto);
     }
+    if (copia_apoyada) vm->sp--; /* quita la copia apoyada */
+    vm->sp--;                    /* quita el iterable */
     Iter *it = nuevo_objeto(sizeof(Iter), O_ITER);
     it->lista = l;
     it->indice = 0;
@@ -6899,9 +6935,12 @@ static Valor csv_filas_desde(Texto *texto, const char *origen) {
     uint32_t largo = texto->largo, i = 0;
     Lista *cabecera = nueva_lista(8);
     Lista *filas = nueva_lista(8);
+    *vm->sp++ = de_lista(filas);   /* apoyados en la pila: raíces del GC */
+    *vm->sp++ = de_lista(cabecera);
     int primera = 1;
     while (i <= largo) {
         Lista *celdas = nueva_lista(8);
+        *vm->sp++ = de_lista(celdas); /* apoyado en la pila: raíz del GC */
         int vacia = 1;
         for (;;) {
             Buf campo;
@@ -6915,13 +6954,15 @@ static Valor csv_filas_desde(Texto *texto, const char *origen) {
         if (i < largo && datos[i] == '\r') i++;
         if (i < largo && datos[i] == '\n') i++;
         else if (i >= largo) i = largo + 1;
-        if (vacia && celdas->largo == 1) continue;  /* línea en blanco: se salta */
+        if (vacia && celdas->largo == 1) { vm->sp--; continue; }  /* línea en blanco: se salta */
         if (primera) {
+            vm->sp[-1] = de_lista(celdas); /* la cabecera ahora es celdas */
             cabecera = celdas;
             primera = 0;
             continue;
         }
         Dicto *fila = nuevo_dicto();
+        *vm->sp++ = de_objeto((Obj *)fila);
         for (uint32_t k = 0; k < cabecera->largo; k++) {
             Texto *clave = (Texto *)cabecera->elementos[k].v.obj;
             if (k < celdas->largo) {
@@ -6932,8 +6973,10 @@ static Valor csv_filas_desde(Texto *texto, const char *origen) {
             }
         }
         lista_agregar(filas, de_objeto((Obj *)fila));
+        vm->sp -= 2; /* quita fila y celdas */
     }
     if (primera) error_en(0, "%s: el CSV está vacío", origen);
+    vm->sp -= 2;
     return de_lista(filas);
 }
 
@@ -7417,15 +7460,18 @@ static Valor nativa_buscar_patron(VM *v, int argc, Valor *args) {
     EstadoRe e;
     if (!re_buscar(alt, texto, 0, 0, &ini, &fin, &e)) return de_nulo();
     Dicto *d = nuevo_dicto();
+    *vm->sp++ = de_objeto((Obj *)d); /* apoyado en la pila: raíz del GC */
     dicto_poner(d, nuevo_texto("texto"), de_texto(nuevo_texto_largo(texto->datos + ini, fin - ini)));
     dicto_poner(d, nuevo_texto("inicio"), de_entero(utf8_caracter_de(texto->datos, ini)));
     dicto_poner(d, nuevo_texto("fin"), de_entero(utf8_caracter_de(texto->datos, fin)));
     Lista *grupos = nueva_lista(4);
+    *vm->sp++ = de_lista(grupos);
     for (int g = 0; g < RE_GRUPOS_MAX; g++) {
         if (!e.hay[g]) continue;
         lista_agregar(grupos, de_texto(nuevo_texto_largo(texto->datos + e.ini[g], e.fin[g] - e.ini[g])));
     }
     dicto_poner(d, nuevo_texto("grupos"), de_lista(grupos));
+    vm->sp -= 2;
     return de_objeto((Obj *)d);
 }
 
@@ -7442,11 +7488,13 @@ static Valor nativa_encontrar_patrones(VM *v, int argc, Valor *args) {
     AltRe *alt = re_compilar(args[0]);
     Texto *texto = re_texto_arg(args[1], "encontrar_patrones()");
     Lista *l = nueva_lista(8);
+    *vm->sp++ = de_lista(l); /* apoyado en la pila: raíz del GC */
     uint32_t desde = 0, ini = 0, fin = 0;
     while (desde <= texto->largo && re_buscar(alt, texto, desde, 0, &ini, &fin, NULL)) {
         lista_agregar(l, de_texto(nuevo_texto_largo(texto->datos + ini, fin - ini)));
         desde = fin > ini ? fin : fin + 1;
     }
+    vm->sp--;
     return de_lista(l);
 }
 
@@ -7476,6 +7524,7 @@ static Valor nativa_separar_patron(VM *v, int argc, Valor *args) {
     AltRe *alt = re_compilar(args[0]);
     Texto *texto = re_texto_arg(args[1], "separar_patron()");
     Lista *l = nueva_lista(8);
+    *vm->sp++ = de_lista(l); /* apoyado en la pila: raíz del GC */
     uint32_t desde = 0, cursor = 0, ini = 0, fin = 0;
     while (cursor <= texto->largo && re_buscar(alt, texto, cursor, 0, &ini, &fin, NULL)) {
         if (fin == ini) { cursor = ini + 1; continue; }  /* como re.split: ignora los vacíos */
@@ -7483,6 +7532,7 @@ static Valor nativa_separar_patron(VM *v, int argc, Valor *args) {
         desde = cursor = fin;
     }
     lista_agregar(l, de_texto(nuevo_texto_largo(texto->datos + desde, texto->largo - desde)));
+    vm->sp--;
     return de_lista(l);
 }
 
@@ -8966,6 +9016,7 @@ static void *servidor_hilo(void *datos) {
         jmp_buf salto_anterior;
         memcpy(&salto_anterior, &hv->salto_error, sizeof(jmp_buf));
         jmp_buf salto_peticion;
+        Valor *sp_peticion = vm->sp;
         if (setjmp(salto_peticion) == 0) {
             hv->salto_armado = 1;
             memcpy(&hv->salto_error, &salto_peticion, sizeof(jmp_buf));
@@ -8973,6 +9024,9 @@ static void *servidor_hilo(void *datos) {
             Dicto *consulta = nuevo_dicto();
             peticion_consulta(consulta, cadena_consulta);
             Dicto *cabeceras = nuevo_dicto();
+            /* apoyados en la pila: raíces del GC mientras se arma la petición */
+            *vm->sp++ = de_objeto((Obj *)consulta);
+            *vm->sp++ = de_objeto((Obj *)cabeceras);
             {
                 char *linea = buffer;
                 char *fin_cabeceras = strstr(buffer, "\r\n\r\n");
@@ -8997,6 +9051,7 @@ static void *servidor_hilo(void *datos) {
                 }
             }
             Dicto *peticion = nuevo_dicto();
+            *vm->sp++ = de_objeto((Obj *)peticion);
             dicto_poner(peticion, nuevo_texto("metodo"), de_texto(nuevo_texto(metodo)));
             dicto_poner(peticion, nuevo_texto("ruta"), de_texto(nuevo_texto(destino)));
             dicto_poner(peticion, nuevo_texto("url"),
@@ -9009,14 +9064,18 @@ static void *servidor_hilo(void *datos) {
             Valor json = de_nulo();
             if (largo_cuerpo && (cuerpo[0] == '{' || cuerpo[0] == '[')) {
                 Texto *tj = nuevo_texto_largo(cuerpo, (uint32_t)largo_cuerpo);
+                *vm->sp++ = de_texto(tj); /* raíz del GC durante json_valor */
                 Json j = {tj, 0};
                 json = json_valor(&j);
+                vm->sp--;
             }
             dicto_poner(peticion, nuevo_texto("json"), json);
 
             Valor pet = de_objeto((Obj *)peticion);
             resultado = llamar_valor(s->manejador, 1, &pet);
+            vm->sp -= 3; /* quita peticion, cabeceras y consulta */
         } else {
+            vm->sp = sp_peticion; /* el salto saltó los apoyos: la pila queda como estaba */
             fallo = 1;
             snprintf(mensaje_error, sizeof mensaje_error, "error en el manejador");
         }
@@ -9040,6 +9099,8 @@ static void *servidor_hilo(void *datos) {
             bufc_texto(&cuerpo_respuesta, mensaje_error);
         } else if (resultado.etiqueta == T_OBJ && resultado.v.obj->tipo == O_DICTO) {
             Dicto *r = (Dicto *)resultado.v.obj;
+            *vm->sp++ = resultado; /* apoyado en la pila: raíz del GC mientras
+                                    * se arma la respuesta (dicto_buscar asigna) */
             Valor *v_estado = dicto_buscar(r, nuevo_texto("estado"));
             if (v_estado && v_estado->etiqueta == T_INT) estado = (int)v_estado->v.entero;
             Valor *v_tipo = dicto_buscar(r, nuevo_texto("tipo"));
@@ -9087,6 +9148,7 @@ static void *servidor_hilo(void *datos) {
                 bufc_poner(&cuerpo_respuesta, bytes, largo_bytes);
                 free(bytes);
             }
+            vm->sp--;
         } else if (resultado.etiqueta == T_OBJ && (resultado.v.obj->tipo == O_LISTA)) {
             tipo = "application/json; charset=utf-8";
             Buffer jb;
